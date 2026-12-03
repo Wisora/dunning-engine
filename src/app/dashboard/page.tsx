@@ -16,36 +16,63 @@ const supabase = createClient<Database>(
 
 type Tenant = Database['public']['Tables']['tenants']['Row'];
 type FailedInvoice = Database['public']['Tables']['failed_invoices']['Row'];
+type BillingInterval = 'monthly' | 'annual';
+type InvoiceFilter = 'all' | 'pending' | 'retrying' | 'recovered' | 'failed';
 
 interface Tier {
   name: string;
-  priceZar: number;
-  priceUsd: number;
-  interval: string;
+  badge?: string;
+  monthlyZar: number;
+  annualZar: number;
+  monthlyUsd: number;
+  annualUsd: number;
   description: string;
+  highlights: string[];
 }
 
 const TIERS: Tier[] = [
   {
     name: 'Starter',
-    priceZar: 499,
-    priceUsd: 49,
-    interval: 'month',
-    description: 'For early-stage SaaS founders automating their first failed invoices.',
+    monthlyZar: 499,
+    annualZar: 4990,
+    monthlyUsd: 49,
+    annualUsd: 490,
+    description:
+      'Automated payment recovery for early-stage SaaS apps—ideal for solo founders recovering their first failed invoices.',
+    highlights: [
+      'Up to 100 failed invoices / mo',
+      'Automated dunning email sequence',
+      'Hosted payment recovery links',
+    ],
   },
   {
     name: 'Growth',
-    priceZar: 1299,
-    priceUsd: 129,
-    interval: 'month',
-    description: 'For scaling companies with higher volume and custom email branding.',
+    badge: 'Most Popular',
+    monthlyZar: 1299,
+    annualZar: 12990,
+    monthlyUsd: 129,
+    annualUsd: 1290,
+    description:
+      'Higher-volume recovery with custom business branding and sender details—built for growing subscription businesses.',
+    highlights: [
+      'Up to 1,000 failed invoices / mo',
+      'Custom business branding & sender details',
+      'Priority retry & recovery analytics',
+    ],
   },
   {
     name: 'Scale',
-    priceZar: 2999,
-    priceUsd: 299,
-    interval: 'month',
-    description: 'For high-volume enterprises requiring multi-gateway support.',
+    monthlyZar: 2999,
+    annualZar: 29990,
+    monthlyUsd: 299,
+    annualUsd: 2990,
+    description:
+      'High-capacity dunning for scaling companies and multi-product operators needing higher volume and priority support.',
+    highlights: [
+      'Unlimited failed invoices',
+      'Multi-gateway & high-volume routing',
+      'Priority onboarding & support',
+    ],
   },
 ];
 
@@ -69,9 +96,14 @@ export default function FounderDashboard() {
   const [invoices, setInvoices] = useState<FailedInvoice[]>([]);
   const [dataLoading, setDataLoading] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'overview' | 'settings' | 'pricing'>('overview');
+  const [billingInterval, setBillingInterval] = useState<BillingInterval>('monthly');
+  const [invoiceSearch, setInvoiceSearch] = useState<string>('');
+  const [invoiceFilter, setInvoiceFilter] = useState<InvoiceFilter>('all');
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
+  const [copiedWebhook, setCopiedWebhook] = useState<boolean>(false);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
-  const [subscribingTier, setSubscribingTier] = useState<string | null>(null);
+  const [checkoutSuccessBanner, setCheckoutSuccessBanner] = useState<boolean>(false);
+  const [subscribingKey, setSubscribingKey] = useState<string | null>(null);
 
   // --- Settings Form State ---
   const [settingsForm, setSettingsForm] = useState({
@@ -88,6 +120,26 @@ export default function FounderDashboard() {
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+
+  // 0. Handle URL Query Params (?tab=pricing&checkout=success)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const tabParam = params.get('tab');
+    const checkoutParam = params.get('checkout');
+
+    if (tabParam === 'pricing' || tabParam === 'settings' || tabParam === 'overview') {
+      setActiveTab(tabParam);
+    }
+
+    if (checkoutParam === 'success') {
+      setCheckoutSuccessBanner(true);
+      const cleanUrl = `${window.location.pathname}${
+        tabParam ? `?tab=${encodeURIComponent(tabParam)}` : ''
+      }`;
+      window.history.replaceState({}, '', cleanUrl);
+    }
+  }, []);
 
   // 1. Initial Session Handshake
   useEffect(() => {
@@ -157,7 +209,7 @@ export default function FounderDashboard() {
     }
   }, [session, fetchTenantData]);
 
-  // 3. Computed KPI Metrics
+  // 3. Computed KPI Metrics & Filtered Invoices
   const metrics = useMemo(() => {
     const recovered = invoices
       .filter((inv) => inv.status === 'recovered')
@@ -173,6 +225,28 @@ export default function FounderDashboard() {
 
     return { recovered, pendingAtRisk, totalCount, recoveredCount, recoveryRate };
   }, [invoices]);
+
+  const filteredInvoices = useMemo(() => {
+    const query = invoiceSearch.trim().toLowerCase();
+    return invoices.filter((inv) => {
+      const matchesStatus = invoiceFilter === 'all' || inv.status === invoiceFilter;
+      const matchesQuery =
+        !query ||
+        inv.customer_email.toLowerCase().includes(query) ||
+        (inv.customer_name || '').toLowerCase().includes(query);
+      return matchesStatus && matchesQuery;
+    });
+  }, [invoices, invoiceFilter, invoiceSearch]);
+
+  const webhookEndpointUrl = useMemo(() => {
+    const base =
+      typeof window !== 'undefined'
+        ? window.location.origin
+        : 'https://dunningengine.wisorainnovations.com';
+    return tenant?.id
+      ? `${base}/api/webhooks/paystack?tenantId=${tenant.id}`
+      : `${base}/api/webhooks/paystack`;
+  }, [tenant?.id]);
 
   const formatCurrency = useCallback(
     (val: number, cur: string = tenant?.currency || 'ZAR') => {
@@ -299,15 +373,16 @@ export default function FounderDashboard() {
     }
   };
 
-  // 6. Paystack Subscription Checkout via Server Route
-  const handlePaystackCheckout = async (tier: Tier) => {
+  // 6. Paystack Subscription Checkout via Server Route (ZAR & USD, Monthly & Annual)
+  const handlePaystackCheckout = async (tier: Tier, currency: 'ZAR' | 'USD') => {
     if (!session?.access_token) {
       setAuthError('Please sign in again before starting a subscription.');
       return;
     }
 
+    const loadingId = `${tier.name}-${currency}`;
     setActionMessage(null);
-    setSubscribingTier(tier.name);
+    setSubscribingKey(loadingId);
 
     try {
       const res = await fetch('/api/billing/subscribe', {
@@ -318,6 +393,8 @@ export default function FounderDashboard() {
         },
         body: JSON.stringify({
           tier: tier.name.toLowerCase(),
+          interval: billingInterval,
+          currency,
           tenantId: tenant?.id ?? null,
         }),
       });
@@ -335,7 +412,7 @@ export default function FounderDashboard() {
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Checkout initialization failed.';
       setActionMessage(msg);
-      setSubscribingTier(null);
+      setSubscribingKey(null);
     }
   };
 
@@ -346,8 +423,11 @@ export default function FounderDashboard() {
       return;
     }
 
+    const usdPrice = billingInterval === 'annual' ? tier.annualUsd : tier.monthlyUsd;
+    const periodLabel = billingInterval === 'annual' ? 'yr' : 'mo';
+
     setActionMessage(
-      `To pay $${tier.priceUsd} USD/mo for ${tier.name} via Payoneer, send your transfer to ${settingsForm.payoneer_email.trim()}.`
+      `To pay $${usdPrice.toLocaleString()} USD/${periodLabel} for ${tier.name} (${billingInterval}) via Payoneer, send your transfer to ${settingsForm.payoneer_email.trim()}.`
     );
   };
 
@@ -360,6 +440,16 @@ export default function FounderDashboard() {
       setTimeout(() => setCopiedToken(null), 2000);
     } catch {
       setActionMessage(`Recovery URL: ${url}`);
+    }
+  };
+
+  const copyWebhookUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(webhookEndpointUrl);
+      setCopiedWebhook(true);
+      setTimeout(() => setCopiedWebhook(false), 2000);
+    } catch {
+      setActionMessage(`Webhook URL: ${webhookEndpointUrl}`);
     }
   };
 
@@ -559,7 +649,7 @@ export default function FounderDashboard() {
             </div>
             <div className="truncate">
               <div className="font-semibold text-sm tracking-tight text-neutral-100 truncate">
-                {tenant?.business_name || 'My SaaS'}
+                {tenant?.business_name || 'DunningEngine'}
               </div>
               <span className="text-[11px] text-neutral-500 font-mono">
                 {tenant?.id ? `ID: ${tenant.id.slice(0, 8)}...` : 'Setup Pending'}
@@ -616,6 +706,21 @@ export default function FounderDashboard() {
       </header>
 
       <main className="w-full flex-1 max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+        {checkoutSuccessBanner && (
+          <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200">
+            <span>
+              Payment received! Your DunningEngine subscription is now active.
+            </span>
+            <button
+              type="button"
+              onClick={() => setCheckoutSuccessBanner(false)}
+              className="text-emerald-300 hover:text-white font-medium"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {actionMessage && (
           <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-xs text-indigo-200">
             <span>{actionMessage}</span>
@@ -631,6 +736,26 @@ export default function FounderDashboard() {
 
         {activeTab === 'overview' ? (
           <div className="space-y-8">
+            {!dataLoading && !tenant && (
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 p-4 rounded-2xl bg-amber-500/10 border border-amber-500/25">
+                <div>
+                  <h2 className="text-xs font-semibold text-amber-200">
+                    Complete Your Workspace Setup
+                  </h2>
+                  <p className="text-xs text-amber-300/80 mt-0.5">
+                    Add your business name, support email, and Paystack/Resend API keys to start logging failed invoices.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('settings')}
+                  className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-neutral-950 font-semibold text-xs transition shrink-0"
+                >
+                  Open Settings
+                </button>
+              </div>
+            )}
+
             {/* KPI Metric Cards */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div className="bg-neutral-900/60 border border-neutral-800 rounded-2xl p-5">
@@ -672,26 +797,52 @@ export default function FounderDashboard() {
 
             {/* Invoices Ledger */}
             <div className="bg-neutral-900/40 border border-neutral-800 rounded-2xl overflow-hidden">
-              <div className="p-5 border-b border-neutral-800 flex items-center justify-between">
+              <div className="p-5 border-b border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
                   <h2 className="text-base font-semibold text-neutral-100">Failed Invoices Ledger</h2>
                   <p className="text-xs text-neutral-500">Live payment recovery stream</p>
                 </div>
-                {session?.user && (
-                  <button
-                    type="button"
-                    onClick={() => fetchTenantData(session.user.id)}
-                    disabled={dataLoading}
-                    className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-xs text-neutral-200 transition disabled:opacity-50"
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={invoiceSearch}
+                    onChange={(e) => setInvoiceSearch(e.target.value)}
+                    placeholder="Search email or name..."
+                    className="px-3 py-1.5 bg-neutral-950 border border-neutral-800 rounded-lg text-xs text-neutral-200 placeholder:text-neutral-600 focus:outline-none focus:border-indigo-500"
+                  />
+
+                  <select
+                    value={invoiceFilter}
+                    onChange={(e) => setInvoiceFilter(e.target.value as InvoiceFilter)}
+                    aria-label="Filter invoices by status"
+                    className="px-2.5 py-1.5 bg-neutral-950 border border-neutral-800 rounded-lg text-xs text-neutral-300 focus:outline-none focus:border-indigo-500"
                   >
-                    <span>{dataLoading ? 'Syncing...' : 'Refresh'}</span>
-                  </button>
-                )}
+                    <option value="all">All Statuses</option>
+                    <option value="pending">Pending</option>
+                    <option value="retrying">Retrying</option>
+                    <option value="recovered">Recovered</option>
+                    <option value="failed">Failed</option>
+                  </select>
+
+                  {session?.user && (
+                    <button
+                      type="button"
+                      onClick={() => fetchTenantData(session.user.id)}
+                      disabled={dataLoading}
+                      className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-xs text-neutral-200 transition disabled:opacity-50"
+                    >
+                      <span>{dataLoading ? 'Syncing...' : 'Refresh'}</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
-              {invoices.length === 0 ? (
+              {filteredInvoices.length === 0 ? (
                 <div className="p-12 text-center text-neutral-500 text-sm">
-                  No failed payments logged yet. Webhook events received from Paystack will appear here.
+                  {invoices.length === 0
+                    ? 'No failed payments logged yet. Webhook events received from Paystack will appear here.'
+                    : 'No invoices match your current search or status filter.'}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
@@ -707,7 +858,7 @@ export default function FounderDashboard() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-neutral-800/60 text-neutral-300">
-                      {invoices.map((inv) => (
+                      {filteredInvoices.map((inv) => (
                         <tr key={inv.id} className="hover:bg-neutral-900/50 transition">
                           <td className="py-3.5 px-4">
                             <div className="font-medium text-neutral-200">
@@ -770,54 +921,141 @@ export default function FounderDashboard() {
              PRICING TIERS TAB
              ========================================== */
           <div className="space-y-6">
-            <div>
-              <h2 className="text-lg font-semibold text-neutral-100">Subscription Tiers</h2>
-              <p className="text-xs text-neutral-400">
-                Choose a plan or let clients select their tier for automated dunning.
-              </p>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              {TIERS.map((tier) => (
-                <div
-                  key={tier.name}
-                  className="bg-neutral-900/60 border border-neutral-800 rounded-2xl p-6 flex flex-col justify-between"
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-semibold text-neutral-100">Subscription Tiers</h2>
+                <p className="text-xs text-neutral-400">
+                  Choose a plan in ZAR or USD—save ~17% (2 months free) with annual billing.
+                </p>
+              </div>
+
+              {/* Monthly / Annual Billing Toggle */}
+              <div className="inline-flex items-center bg-neutral-900 border border-neutral-800 rounded-xl p-1 self-start">
+                <button
+                  type="button"
+                  onClick={() => setBillingInterval('monthly')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition ${
+                    billingInterval === 'monthly'
+                      ? 'bg-neutral-800 text-neutral-100 shadow'
+                      : 'text-neutral-400 hover:text-neutral-200'
+                  }`}
                 >
-                  <div>
-                    <h3 className="text-base font-semibold text-neutral-100">{tier.name}</h3>
-                    <p className="text-xs text-neutral-400 mt-1">{tier.description}</p>
-                    <div className="mt-4">
-                      <div className="text-2xl font-bold text-neutral-100">
-                        R{tier.priceZar}{' '}
-                        <span className="text-xs text-neutral-500 font-normal">
-                          / {tier.interval}
-                        </span>
+                  Monthly
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBillingInterval('annual')}
+                  className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition flex items-center gap-1.5 ${
+                    billingInterval === 'annual'
+                      ? 'bg-indigo-600 text-white shadow'
+                      : 'text-neutral-400 hover:text-neutral-200'
+                  }`}
+                >
+                  <span>Annual</span>
+                  <span
+                    className={`text-[10px] px-1.5 py-0.5 rounded-md font-semibold ${
+                      billingInterval === 'annual'
+                        ? 'bg-indigo-500/50 text-white'
+                        : 'bg-emerald-500/15 text-emerald-400'
+                    }`}
+                  >
+                    Save 17%
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+              {TIERS.map((tier) => {
+                const zarAmount =
+                  billingInterval === 'annual' ? tier.annualZar : tier.monthlyZar;
+                const usdAmount =
+                  billingInterval === 'annual' ? tier.annualUsd : tier.monthlyUsd;
+                const intervalLabel = billingInterval === 'annual' ? 'year' : 'month';
+
+                return (
+                  <div
+                    key={tier.name}
+                    className={`bg-neutral-900/60 border rounded-2xl p-6 flex flex-col justify-between ${
+                      tier.badge
+                        ? 'border-indigo-500/50 shadow-lg shadow-indigo-950/20'
+                        : 'border-neutral-800'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-base font-semibold text-neutral-100">{tier.name}</h3>
+                        {tier.badge && (
+                          <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
+                            {tier.badge}
+                          </span>
+                        )}
                       </div>
-                      <div className="text-xs text-indigo-400 font-medium mt-0.5">
-                        or ${tier.priceUsd} USD (International)
+                      <p className="text-xs text-neutral-400 mt-1.5 leading-relaxed">
+                        {tier.description}
+                      </p>
+
+                      <div className="mt-4 pt-4 border-t border-neutral-800/80">
+                        <div className="text-2xl font-bold text-neutral-100">
+                          R{zarAmount.toLocaleString()}{' '}
+                          <span className="text-xs text-neutral-500 font-normal">
+                            / {intervalLabel}
+                          </span>
+                        </div>
+                        <div className="text-xs text-indigo-400 font-medium mt-1">
+                          or ${usdAmount.toLocaleString()} USD / {intervalLabel}
+                        </div>
                       </div>
+
+                      <ul className="mt-4 space-y-2">
+                        {tier.highlights.map((item) => (
+                          <li
+                            key={item}
+                            className="flex items-center gap-2 text-xs text-neutral-300"
+                          >
+                            <span className="text-emerald-400 font-bold">✓</span>
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="mt-6 space-y-2">
+                      <button
+                        type="button"
+                        disabled={subscribingKey === `${tier.name}-ZAR`}
+                        onClick={() => handlePaystackCheckout(tier, 'ZAR')}
+                        className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white rounded-xl text-xs font-semibold transition shadow"
+                      >
+                        {subscribingKey === `${tier.name}-ZAR`
+                          ? 'Redirecting to Paystack...'
+                          : `Subscribe R${zarAmount.toLocaleString()} (ZAR)`}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={subscribingKey === `${tier.name}-USD`}
+                        onClick={() => handlePaystackCheckout(tier, 'USD')}
+                        className="w-full py-2.5 bg-neutral-800 hover:bg-neutral-700 disabled:opacity-60 text-neutral-100 border border-neutral-700 rounded-xl text-xs font-semibold transition"
+                      >
+                        {subscribingKey === `${tier.name}-USD`
+                          ? 'Redirecting to Paystack...'
+                          : `Subscribe $${usdAmount.toLocaleString()} (USD)`}
+                      </button>
+
+                      {settingsForm.payoneer_email.trim() && (
+                        <button
+                          type="button"
+                          onClick={() => handlePayoneerCheckout(tier)}
+                          className="w-full py-2 text-neutral-400 hover:text-neutral-200 text-[11px] font-medium transition"
+                        >
+                          Pay ${usdAmount.toLocaleString()} via Payoneer
+                        </button>
+                      )}
                     </div>
                   </div>
-                  <div className="mt-6 space-y-2">
-                    <button
-                      type="button"
-                      disabled={subscribingTier === tier.name}
-                      onClick={() => handlePaystackCheckout(tier)}
-                      className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white rounded-xl text-xs font-semibold transition shadow"
-                    >
-                      {subscribingTier === tier.name
-                        ? 'Redirecting to Paystack...'
-                        : `Pay R${tier.priceZar} (Paystack - ZAR)`}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handlePayoneerCheckout(tier)}
-                      className="w-full py-2.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 border border-neutral-700 rounded-xl text-xs font-semibold transition"
-                    >
-                      Pay ${tier.priceUsd} (Payoneer - USD)
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         ) : (
@@ -889,6 +1127,28 @@ export default function FounderDashboard() {
                 <h3 className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
                   Local Gateway (Paystack)
                 </h3>
+
+                <div>
+                  <label className="block text-xs font-medium text-neutral-400 mb-1">
+                    Paystack Webhook URL (Paste into Paystack Dashboard)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={webhookEndpointUrl}
+                      className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-800 rounded-xl text-xs text-neutral-300 font-mono focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={copyWebhookUrl}
+                      className="px-3.5 py-2.5 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-xs font-medium text-neutral-200 transition shrink-0"
+                    >
+                      {copiedWebhook ? 'Copied!' : 'Copy'}
+                    </button>
+                  </div>
+                </div>
+
                 <div>
                   <label className="block text-xs font-medium text-neutral-400 mb-1">
                     Paystack Public Key

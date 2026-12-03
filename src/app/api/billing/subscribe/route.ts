@@ -1,160 +1,199 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
-import { Database } from '@/types/database.types';
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const paystackSecretKey = process.env.PAYSTACK_SECRET_KEY;
+type TierKey = 'starter' | 'growth' | 'scale';
+type BillingInterval = 'monthly' | 'annual';
+type BillingCurrency = 'ZAR' | 'USD';
 
-const PLAN_CONFIG = {
+interface PlanConfig {
+  planCode?: string;
+  amountSubunits: number;
+}
+
+const PLAN_MATRIX: Record<
+  TierKey,
+  Record<BillingInterval, Record<BillingCurrency, PlanConfig>>
+> = {
   starter: {
-    name: 'Starter',
-    amountSubunits: 49900, // R499.00
-    planCode: process.env.PAYSTACK_PLAN_STARTER_ZAR?.trim() || '',
+    monthly: {
+      ZAR: {
+        planCode: process.env.PAYSTACK_PLAN_STARTER_ZAR,
+        amountSubunits: 49900, // R499.00
+      },
+      USD: {
+        planCode: process.env.PAYSTACK_PLAN_STARTER_USD,
+        amountSubunits: 4900, // $49.00
+      },
+    },
+    annual: {
+      ZAR: {
+        planCode: process.env.PAYSTACK_PLAN_STARTER_ANNUAL_ZAR,
+        amountSubunits: 499000, // R4,990.00
+      },
+      USD: {
+        planCode: process.env.PAYSTACK_PLAN_STARTER_ANNUAL_USD,
+        amountSubunits: 49000, // $490.00
+      },
+    },
   },
   growth: {
-    name: 'Growth',
-    amountSubunits: 129900, // R1,299.00
-    planCode: process.env.PAYSTACK_PLAN_GROWTH_ZAR?.trim() || '',
+    monthly: {
+      ZAR: {
+        planCode: process.env.PAYSTACK_PLAN_GROWTH_ZAR,
+        amountSubunits: 129900, // R1,299.00
+      },
+      USD: {
+        planCode: process.env.PAYSTACK_PLAN_GROWTH_USD,
+        amountSubunits: 12900, // $129.00
+      },
+    },
+    annual: {
+      ZAR: {
+        planCode: process.env.PAYSTACK_PLAN_GROWTH_ANNUAL_ZAR,
+        amountSubunits: 1299000, // R12,990.00
+      },
+      USD: {
+        planCode: process.env.PAYSTACK_PLAN_GROWTH_ANNUAL_USD,
+        amountSubunits: 129000, // $1,290.00
+      },
+    },
   },
   scale: {
-    name: 'Scale',
-    amountSubunits: 299900, // R2,999.00
-    planCode: process.env.PAYSTACK_PLAN_SCALE_ZAR?.trim() || '',
+    monthly: {
+      ZAR: {
+        planCode: process.env.PAYSTACK_PLAN_SCALE_ZAR,
+        amountSubunits: 299900, // R2,999.00
+      },
+      USD: {
+        planCode: process.env.PAYSTACK_PLAN_SCALE_USD,
+        amountSubunits: 29900, // $299.00
+      },
+    },
+    annual: {
+      ZAR: {
+        planCode: process.env.PAYSTACK_PLAN_SCALE_ANNUAL_ZAR,
+        amountSubunits: 2999000, // R29,990.00
+      },
+      USD: {
+        planCode: process.env.PAYSTACK_PLAN_SCALE_ANNUAL_USD,
+        amountSubunits: 299000, // $2,990.00
+      },
+    },
   },
-} as const;
-
-type TierKey = keyof typeof PLAN_CONFIG;
-
-interface PaystackInitResponse {
-  status: boolean;
-  message: string;
-  data?: {
-    authorization_url: string;
-    access_code: string;
-    reference: string;
-  };
-}
+};
 
 export async function POST(req: NextRequest) {
   try {
-    if (!supabaseUrl || !supabaseServiceKey) {
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+    const paystackSecretKey = process.env.PAYSTACK_SECRET_KEY;
+
+    if (!supabaseUrl || !supabaseAnonKey || !paystackSecretKey) {
       return NextResponse.json(
-        { error: 'Supabase credentials are not configured on the server.' },
+        { error: 'Billing configuration is incomplete on the server.' },
         { status: 500 }
       );
     }
 
     const authHeader = req.headers.get('authorization');
-    const accessToken = authHeader?.startsWith('Bearer ')
-      ? authHeader.slice(7).trim()
-      : '';
-
-    if (!accessToken) {
-      return NextResponse.json({ error: 'Unauthorized: missing session token.' }, { status: 401 });
+    const token = authHeader?.replace(/^Bearer\s+/i, '').trim();
+    if (!token) {
+      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const adminSupabase = createClient<Database>(supabaseUrl, supabaseServiceKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-
+    const supabase = createClient(supabaseUrl, supabaseAnonKey);
     const {
       data: { user },
-      error: userError,
-    } = await adminSupabase.auth.getUser(accessToken);
+      error: authError,
+    } = await supabase.auth.getUser(token);
 
-    if (userError || !user || !user.email) {
-      return NextResponse.json({ error: 'Invalid or expired user session.' }, { status: 401 });
+    if (authError || !user?.email) {
+      return NextResponse.json({ error: 'Invalid session' }, { status: 401 });
     }
 
-    const body = (await req.json().catch(() => null)) as {
+    let body: {
       tier?: string;
+      interval?: string;
+      currency?: string;
       tenantId?: string | null;
-    } | null;
+    };
 
-    const tierKey = (body?.tier || '').trim().toLowerCase() as TierKey;
-    const tierSpec = PLAN_CONFIG[tierKey];
-
-    if (!tierSpec) {
-      return NextResponse.json(
-        { error: 'Invalid subscription tier. Choose Starter, Growth, or Scale.' },
-        { status: 400 }
-      );
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
     }
 
-    let resolvedTenant = null;
-    if (body?.tenantId) {
-      const { data: tenantRow } = await adminSupabase
-        .from('tenants')
-        .select('id, user_id, paystack_secret_key')
-        .eq('id', body.tenantId)
-        .eq('user_id', user.id)
-        .maybeSingle();
-      resolvedTenant = tenantRow;
-    } else {
-      const { data: tenantRow } = await adminSupabase
-        .from('tenants')
-        .select('id, user_id, paystack_secret_key')
-        .eq('user_id', user.id)
-        .maybeSingle();
-      resolvedTenant = tenantRow;
+    const tierKey = body.tier?.toLowerCase() as TierKey;
+    const interval: BillingInterval =
+      body.interval === 'annual' ? 'annual' : 'monthly';
+    const currency: BillingCurrency =
+      body.currency?.toUpperCase() === 'USD' ? 'USD' : 'ZAR';
+
+    if (!tierKey || !PLAN_MATRIX[tierKey]) {
+      return NextResponse.json({ error: 'Invalid subscription tier.' }, { status: 400 });
     }
 
-    const secretKey =
-      resolvedTenant?.paystack_secret_key?.trim() || paystackSecretKey?.trim() || '';
+    const selectedPlan = PLAN_MATRIX[tierKey][interval][currency];
+    const planCode = selectedPlan.planCode?.trim();
 
-    if (!secretKey) {
+    if (!planCode) {
       return NextResponse.json(
-        { error: 'Paystack secret key is not configured.' },
+        {
+          error: `Paystack plan code for ${tierKey} (${interval} ${currency}) is not configured.`,
+        },
         { status: 500 }
       );
     }
 
-    const appBaseUrl =
-      process.env.NEXT_PUBLIC_APP_URL?.trim() || 'https://dunningengine.wisorainnovations.com';
+    const appUrl =
+      process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, '') ||
+      req.nextUrl.origin;
 
-    const paystackPayload: Record<string, unknown> = {
-      email: user.email,
-      amount: tierSpec.amountSubunits,
-      currency: 'ZAR',
-      callback_url: `${appBaseUrl}/dashboard?tab=pricing&checkout=success`,
-      metadata: {
-        app: 'dunning_engine',
-        tier: tierKey,
-        user_id: user.id,
-        tenant_id: resolvedTenant?.id ?? null,
-      },
-    };
-
-    if (tierSpec.planCode) {
-      paystackPayload.plan = tierSpec.planCode;
-    }
-
-    const paystackRes = await fetch('https://api.paystack.co/transaction/initialize', {
+    const initRes = await fetch('https://api.paystack.co/transaction/initialize', {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${secretKey}`,
+        Authorization: `Bearer ${paystackSecretKey}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify(paystackPayload),
-      cache: 'no-store',
+      body: JSON.stringify({
+        email: user.email,
+        amount: selectedPlan.amountSubunits,
+        currency,
+        plan: planCode,
+        callback_url: `${appUrl}/dashboard?tab=pricing&checkout=success`,
+        metadata: {
+          app: 'dunning_engine',
+          tier: tierKey,
+          interval,
+          user_id: user.id,
+          tenant_id: body.tenantId ?? null,
+        },
+      }),
     });
 
-    const paystackJson = (await paystackRes.json().catch(() => null)) as PaystackInitResponse | null;
+    const initData = (await initRes.json()) as {
+      status?: boolean;
+      message?: string;
+      data?: { authorization_url?: string; reference?: string };
+    };
 
-    if (!paystackRes.ok || !paystackJson?.status || !paystackJson.data?.authorization_url) {
+    if (!initRes.ok || !initData.status || !initData.data?.authorization_url) {
       return NextResponse.json(
-        { error: paystackJson?.message || 'Unable to initialize Paystack checkout.' },
-        { status: 400 }
+        { error: initData.message || 'Failed to initialize Paystack checkout.' },
+        { status: 502 }
       );
     }
 
     return NextResponse.json({
-      authorization_url: paystackJson.data.authorization_url,
-      reference: paystackJson.data.reference,
+      authorization_url: initData.data.authorization_url,
+      reference: initData.data.reference,
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Failed to initialize subscription.';
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error('Billing subscribe error:', err);
+    return NextResponse.json(
+      { error: 'Unexpected error initializing subscription.' },
+      { status: 500 }
+    );
   }
 }
