@@ -4,7 +4,6 @@ import { createClient } from '@supabase/supabase-js';
 import { Resend } from 'resend';
 import { Database } from '@/types/database.types';
 
-// 1. Initialize Supabase Service Role client (bypasses RLS for secure background tasks)
 const supabaseAdmin = createClient<Database>(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
   process.env.SUPABASE_SERVICE_ROLE_KEY!,
@@ -16,7 +15,6 @@ const supabaseAdmin = createClient<Database>(
   }
 );
 
-// 2. Paystack Payload Interfaces
 interface PaystackCustomer {
   email: string;
   first_name?: string | null;
@@ -26,7 +24,7 @@ interface PaystackCustomer {
 
 interface PaystackData {
   reference?: string;
-  amount: number; // Paystack sends amounts in subunit (e.g., kobo/cents)
+  amount: number;
   currency: string;
   customer: PaystackCustomer;
   invoice_code?: string;
@@ -36,17 +34,16 @@ interface PaystackData {
 }
 
 interface PaystackWebhookEvent {
-  event: 'charge.failed' | 'invoice.payment_failed' | string;
+  event: string;
   data: PaystackData;
 }
 
-// 3. Helper: Timing-safe HMAC SHA-512 Signature Verification
 function verifyPaystackSignature(
   rawBody: string,
   signatureHeader: string | null,
   secretKey: string
 ): boolean {
-  if (!signatureHeader) return false;
+  if (!signatureHeader || !secretKey) return false;
 
   const expectedSignature = crypto
     .createHmac('sha512', secretKey)
@@ -63,7 +60,6 @@ function verifyPaystackSignature(
   return crypto.timingSafeEqual(expectedBuffer, signatureBuffer);
 }
 
-// 4. Helper: HTML Dunning Email Builder
 function generateRecoveryEmailHtml({
   businessName,
   customerName,
@@ -119,31 +115,70 @@ function generateRecoveryEmailHtml({
   `.trim();
 }
 
-// 5. Webhook POST Route Handler
 export async function POST(req: NextRequest) {
   try {
     const rawBody = await req.text();
     const signature = req.headers.get('x-paystack-signature');
     const { searchParams } = new URL(req.url);
-    const tenantIdParam = searchParams.get('tenantId');
+    const tenantIdParam = searchParams.get('tenantId')?.trim() || '';
 
-    // 5.1 Determine Tenant Context
-    let tenantQuery = supabaseAdmin.from('tenants').select('*');
-    
-    if (tenantIdParam) {
-      tenantQuery = tenantQuery.eq('id', tenantIdParam);
+    let eventPayload: PaystackWebhookEvent;
+    try {
+      eventPayload = JSON.parse(rawBody) as PaystackWebhookEvent;
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
     }
 
-    const { data: tenant, error: tenantError } = await tenantQuery.single();
+    const { event, data } = eventPayload;
+    const metadataApp =
+      typeof data?.metadata?.app === 'string' ? data.metadata.app.trim() : '';
 
-    if (tenantError || !tenant) {
+    // Ignore events explicitly tagged for another app in the shared Paystack account
+    if (metadataApp && metadataApp !== 'dunning_engine') {
       return NextResponse.json(
-        { error: 'Tenant not found or invalid tenantId parameter' },
-        { status: 404 }
+        { received: true, ignored: true, reason: `Ignored app: ${metadataApp}` },
+        { status: 200 }
       );
     }
 
-    // Tenant-configured secret key takes priority; fall back to platform secret key if not set
+    const metadataTenantId =
+      typeof data?.metadata?.tenant_id === 'string' ? data.metadata.tenant_id.trim() : '';
+    const resolvedTenantId = tenantIdParam || metadataTenantId;
+
+    // Resolve tenant cleanly without guessing across multiple rows
+    let tenant = null;
+    if (resolvedTenantId) {
+      const { data: tenantById, error: tenantByIdErr } = await supabaseAdmin
+        .from('tenants')
+        .select('*')
+        .eq('id', resolvedTenantId)
+        .maybeSingle();
+
+      if (tenantByIdErr) {
+        throw new Error(`Failed to fetch tenant: ${tenantByIdErr.message}`);
+      }
+      tenant = tenantById;
+    } else {
+      const { data: allTenants, error: tenantsErr } = await supabaseAdmin
+        .from('tenants')
+        .select('*')
+        .limit(2);
+
+      if (tenantsErr) {
+        throw new Error(`Failed to query tenants: ${tenantsErr.message}`);
+      }
+      if (allTenants && allTenants.length === 1) {
+        tenant = allTenants[0];
+      }
+    }
+
+    if (!tenant) {
+      return NextResponse.json(
+        { error: 'Missing or ambiguous tenantId for webhook event' },
+        { status: 400 }
+      );
+    }
+
     const paystackSecretKey =
       tenant.paystack_secret_key || process.env.PAYSTACK_SECRET_KEY;
 
@@ -154,34 +189,87 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 5.2 Validate Webhook Signature
-    const isSignatureValid = verifyPaystackSignature(
-      rawBody,
-      signature,
-      paystackSecretKey
-    );
-
-    if (!isSignatureValid) {
+    if (!verifyPaystackSignature(rawBody, signature, paystackSecretKey)) {
       return NextResponse.json(
         { error: 'Invalid HMAC signature' },
         { status: 401 }
       );
     }
 
-    // 5.3 Parse Payload & Filter Target Events
-    const eventPayload: PaystackWebhookEvent = JSON.parse(rawBody);
-    const { event, data } = eventPayload;
+    const customerEmail = data.customer?.email?.trim().toLowerCase();
+
+    // Handle successful charges so paid recovery invoices settle automatically
+    if (event === 'charge.success') {
+      const recoveryToken =
+        typeof data.metadata?.recovery_token === 'string'
+          ? data.metadata.recovery_token.trim()
+          : '';
+      const nowIso = new Date().toISOString();
+
+      let targetInvoice = null;
+      if (recoveryToken) {
+        const { data: byToken } = await supabaseAdmin
+          .from('failed_invoices')
+          .select('id, status')
+          .eq('tenant_id', tenant.id)
+          .eq('recovery_token', recoveryToken)
+          .maybeSingle();
+        targetInvoice = byToken;
+      } else if (data.reference) {
+        const { data: byRef } = await supabaseAdmin
+          .from('failed_invoices')
+          .select('id, status')
+          .eq('tenant_id', tenant.id)
+          .eq('paystack_transaction_reference', data.reference)
+          .maybeSingle();
+        targetInvoice = byRef;
+      } else if (customerEmail) {
+        const { data: byEmail } = await supabaseAdmin
+          .from('failed_invoices')
+          .select('id, status')
+          .eq('tenant_id', tenant.id)
+          .eq('customer_email', customerEmail)
+          .in('status', ['pending', 'retrying'])
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        targetInvoice = byEmail;
+      }
+
+      if (targetInvoice && targetInvoice.status !== 'recovered') {
+        await supabaseAdmin
+          .from('failed_invoices')
+          .update({
+            status: 'recovered',
+            recovered_at: nowIso,
+            paystack_transaction_reference: data.reference || null,
+          })
+          .eq('id', targetInvoice.id);
+
+        await supabaseAdmin.from('recovery_logs').insert({
+          tenant_id: tenant.id,
+          failed_invoice_id: targetInvoice.id,
+          event_type: 'payment_recovered',
+          status: 'success',
+          message: `Invoice settled via Paystack webhook (${data.reference || 'no ref'})`,
+          payload: {
+            paystack_event: event,
+            reference: data.reference || null,
+            timestamp: nowIso,
+          },
+        });
+      }
+
+      return NextResponse.json({ received: true, event }, { status: 200 });
+    }
 
     if (event !== 'charge.failed' && event !== 'invoice.payment_failed') {
-      // Gracefully acknowledge unsupported events
       return NextResponse.json(
         { received: true, ignored: true, reason: `Ignored event: ${event}` },
         { status: 200 }
       );
     }
 
-    // 5.4 Extract Normalized Event Data
-    const customerEmail = data.customer?.email?.trim().toLowerCase();
     if (!customerEmail) {
       return NextResponse.json(
         { error: 'Event payload missing customer email' },
@@ -195,15 +283,13 @@ export async function POST(req: NextRequest) {
         .join(' ')
         .trim() || 'Valued Customer';
 
-    // Paystack amounts are received in subunits (e.g., 50000 kobo/cents = 500.00 ZAR/NGN)
-    const normalizedAmount = Number((data.amount / 100).toFixed(2));
+    const normalizedAmount = Number(((data.amount || 0) / 100).toFixed(2));
     const currency = (data.currency || tenant.currency || 'ZAR').toUpperCase();
     const invoiceCode = data.invoice_code || null;
     const subscriptionCode = data.subscription_code || null;
     const customerCode = data.customer.customer_code || null;
     const reference = data.reference || null;
 
-    // 5.5 Check for Existing Failed Invoice Record (Idempotency & Retry Counter)
     let query = supabaseAdmin
       .from('failed_invoices')
       .select('*')
@@ -229,7 +315,6 @@ export async function POST(req: NextRequest) {
     let recoveryToken: string;
 
     if (invoiceRecord) {
-      // Record exists: update attempt count, last attempt timestamp, and reset status to 'retrying'
       recoveryToken = invoiceRecord.recovery_token;
 
       const { data: updatedRecord, error: updateError } = await supabaseAdmin
@@ -253,7 +338,6 @@ export async function POST(req: NextRequest) {
       }
       invoiceRecord = updatedRecord;
     } else {
-      // New failed invoice: generate a secure 64-character token and insert
       recoveryToken = crypto.randomBytes(32).toString('hex');
       const tokenExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
 
@@ -286,10 +370,9 @@ export async function POST(req: NextRequest) {
       invoiceRecord = insertedRecord;
     }
 
-    // 5.6 Trigger Resend API Email Sequence
     const resendApiKey = tenant.resend_api_key || process.env.RESEND_API_KEY;
     const appBaseUrl =
-      process.env.NEXT_PUBLIC_APP_URL || 'https://yourdomain.com';
+      process.env.NEXT_PUBLIC_APP_URL || 'https://dunningengine.wisorainnovations.com';
     const recoveryUrl = `${appBaseUrl}/recover/${recoveryToken}`;
 
     const formattedAmount = new Intl.NumberFormat('en-US', {
@@ -332,7 +415,6 @@ export async function POST(req: NextRequest) {
       emailErrorMessage = 'No Resend API Key configured for tenant or system';
     }
 
-    // 5.7 Audit Log: recovery_logs
     await supabaseAdmin.from('recovery_logs').insert({
       tenant_id: tenant.id,
       failed_invoice_id: invoiceRecord.id,
