@@ -17,21 +17,21 @@ const PLAN_MATRIX: Record<
   starter: {
     monthly: {
       ZAR: {
-        planCode: process.env.PAYSTACK_PLAN_STARTER_ZAR,
+        planCode: process.env.PAYSTACK_PLAN_STARTER_MONTHLY,
         amountSubunits: 49900, // R499.00
       },
       USD: {
-        planCode: process.env.PAYSTACK_PLAN_STARTER_USD,
+        planCode: process.env.PAYSTACK_PLAN_STARTER_MONTHLY,
         amountSubunits: 4900, // $49.00
       },
     },
     annual: {
       ZAR: {
-        planCode: process.env.PAYSTACK_PLAN_STARTER_ANNUAL_ZAR,
+        planCode: process.env.PAYSTACK_PLAN_STARTER_ANNUAL,
         amountSubunits: 499000, // R4,990.00
       },
       USD: {
-        planCode: process.env.PAYSTACK_PLAN_STARTER_ANNUAL_USD,
+        planCode: process.env.PAYSTACK_PLAN_STARTER_ANNUAL,
         amountSubunits: 49000, // $490.00
       },
     },
@@ -39,21 +39,21 @@ const PLAN_MATRIX: Record<
   growth: {
     monthly: {
       ZAR: {
-        planCode: process.env.PAYSTACK_PLAN_GROWTH_ZAR,
+        planCode: process.env.PAYSTACK_PLAN_GROWTH_MONTHLY,
         amountSubunits: 129900, // R1,299.00
       },
       USD: {
-        planCode: process.env.PAYSTACK_PLAN_GROWTH_USD,
+        planCode: process.env.PAYSTACK_PLAN_GROWTH_MONTHLY,
         amountSubunits: 12900, // $129.00
       },
     },
     annual: {
       ZAR: {
-        planCode: process.env.PAYSTACK_PLAN_GROWTH_ANNUAL_ZAR,
+        planCode: process.env.PAYSTACK_PLAN_GROWTH_ANNUAL,
         amountSubunits: 1299000, // R12,990.00
       },
       USD: {
-        planCode: process.env.PAYSTACK_PLAN_GROWTH_ANNUAL_USD,
+        planCode: process.env.PAYSTACK_PLAN_GROWTH_ANNUAL,
         amountSubunits: 129000, // $1,290.00
       },
     },
@@ -61,21 +61,21 @@ const PLAN_MATRIX: Record<
   scale: {
     monthly: {
       ZAR: {
-        planCode: process.env.PAYSTACK_PLAN_SCALE_ZAR,
+        planCode: process.env.PAYSTACK_PLAN_SCALE_MONTHLY,
         amountSubunits: 299900, // R2,999.00
       },
       USD: {
-        planCode: process.env.PAYSTACK_PLAN_SCALE_USD,
+        planCode: process.env.PAYSTACK_PLAN_SCALE_MONTHLY,
         amountSubunits: 29900, // $299.00
       },
     },
     annual: {
       ZAR: {
-        planCode: process.env.PAYSTACK_PLAN_SCALE_ANNUAL_ZAR,
+        planCode: process.env.PAYSTACK_PLAN_SCALE_ANNUAL,
         amountSubunits: 2999000, // R29,990.00
       },
       USD: {
-        planCode: process.env.PAYSTACK_PLAN_SCALE_ANNUAL_USD,
+        planCode: process.env.PAYSTACK_PLAN_SCALE_ANNUAL,
         amountSubunits: 299000, // $2,990.00
       },
     },
