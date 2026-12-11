@@ -10,77 +10,92 @@ interface PlanConfig {
   amountSubunits: number;
 }
 
-const PLAN_MATRIX: Record<
+function getPlanCode(
+  tier: TierKey,
+  interval: BillingInterval,
+  currency: BillingCurrency
+): string | undefined {
+  const upperTier = tier.toUpperCase();
+  const upperInterval = interval.toUpperCase();
+  return (
+    process.env[`PAYSTACK_PLAN_${upperTier}_${upperInterval}_${currency}`]?.trim() ||
+    process.env[`PAYSTACK_PLAN_${upperTier}_${upperInterval}`]?.trim()
+  );
+}
+
+function getPlanMatrix(): Record<
   TierKey,
   Record<BillingInterval, Record<BillingCurrency, PlanConfig>>
-> = {
-  starter: {
-    monthly: {
-      ZAR: {
-        planCode: process.env.PAYSTACK_PLAN_STARTER_MONTHLY,
-        amountSubunits: 49900, // R499.00
+> {
+  return {
+    starter: {
+      monthly: {
+        ZAR: {
+          planCode: getPlanCode('starter', 'monthly', 'ZAR'),
+          amountSubunits: 49900, // R499.00
+        },
+        USD: {
+          planCode: getPlanCode('starter', 'monthly', 'USD'),
+          amountSubunits: 4900, // $49.00
+        },
       },
-      USD: {
-        planCode: process.env.PAYSTACK_PLAN_STARTER_MONTHLY,
-        amountSubunits: 4900, // $49.00
-      },
-    },
-    annual: {
-      ZAR: {
-        planCode: process.env.PAYSTACK_PLAN_STARTER_ANNUAL,
-        amountSubunits: 499000, // R4,990.00
-      },
-      USD: {
-        planCode: process.env.PAYSTACK_PLAN_STARTER_ANNUAL,
-        amountSubunits: 49000, // $490.00
-      },
-    },
-  },
-  growth: {
-    monthly: {
-      ZAR: {
-        planCode: process.env.PAYSTACK_PLAN_GROWTH_MONTHLY,
-        amountSubunits: 129900, // R1,299.00
-      },
-      USD: {
-        planCode: process.env.PAYSTACK_PLAN_GROWTH_MONTHLY,
-        amountSubunits: 12900, // $129.00
+      annual: {
+        ZAR: {
+          planCode: getPlanCode('starter', 'annual', 'ZAR'),
+          amountSubunits: 499000, // R4,990.00
+        },
+        USD: {
+          planCode: getPlanCode('starter', 'annual', 'USD'),
+          amountSubunits: 49000, // $490.00
+        },
       },
     },
-    annual: {
-      ZAR: {
-        planCode: process.env.PAYSTACK_PLAN_GROWTH_ANNUAL,
-        amountSubunits: 1299000, // R12,990.00
+    growth: {
+      monthly: {
+        ZAR: {
+          planCode: getPlanCode('growth', 'monthly', 'ZAR'),
+          amountSubunits: 129900, // R1,299.00
+        },
+        USD: {
+          planCode: getPlanCode('growth', 'monthly', 'USD'),
+          amountSubunits: 12900, // $129.00
+        },
       },
-      USD: {
-        planCode: process.env.PAYSTACK_PLAN_GROWTH_ANNUAL,
-        amountSubunits: 129000, // $1,290.00
-      },
-    },
-  },
-  scale: {
-    monthly: {
-      ZAR: {
-        planCode: process.env.PAYSTACK_PLAN_SCALE_MONTHLY,
-        amountSubunits: 299900, // R2,999.00
-      },
-      USD: {
-        planCode: process.env.PAYSTACK_PLAN_SCALE_MONTHLY,
-        amountSubunits: 29900, // $299.00
-      },
-    },
-    annual: {
-      ZAR: {
-        planCode: process.env.PAYSTACK_PLAN_SCALE_ANNUAL,
-        amountSubunits: 2999000, // R29,990.00
-      },
-      USD: {
-        planCode: process.env.PAYSTACK_PLAN_SCALE_ANNUAL,
-        amountSubunits: 299000, // $2,990.00
+      annual: {
+        ZAR: {
+          planCode: getPlanCode('growth', 'annual', 'ZAR'),
+          amountSubunits: 1299000, // R12,990.00
+        },
+        USD: {
+          planCode: getPlanCode('growth', 'annual', 'USD'),
+          amountSubunits: 129000, // $1,290.00
+        },
       },
     },
-  },
-};
+    scale: {
+      monthly: {
+        ZAR: {
+          planCode: getPlanCode('scale', 'monthly', 'ZAR'),
+          amountSubunits: 299900, // R2,999.00
+        },
+        USD: {
+          planCode: getPlanCode('scale', 'monthly', 'USD'),
+          amountSubunits: 29900, // $299.00
+        },
+      },
+      annual: {
+        ZAR: {
+          planCode: getPlanCode('scale', 'annual', 'ZAR'),
+          amountSubunits: 2999000, // R29,990.00
+        },
+        USD: {
+          planCode: getPlanCode('scale', 'annual', 'USD'),
+          amountSubunits: 299000, // $2,990.00
+        },
+      },
+    },
+  };
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -101,7 +116,18 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const supabase = createClient(supabaseUrl, supabaseAnonKey);
+    const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+      global: {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    });
+
     const {
       data: { user },
       error: authError,
@@ -130,12 +156,13 @@ export async function POST(req: NextRequest) {
     const currency: BillingCurrency =
       body.currency?.toUpperCase() === 'USD' ? 'USD' : 'ZAR';
 
-    if (!tierKey || !PLAN_MATRIX[tierKey]) {
+    const planMatrix = getPlanMatrix();
+    if (!tierKey || !planMatrix[tierKey]) {
       return NextResponse.json({ error: 'Invalid subscription tier.' }, { status: 400 });
     }
 
-    const selectedPlan = PLAN_MATRIX[tierKey][interval][currency];
-    const planCode = selectedPlan.planCode?.trim();
+    const selectedPlan = planMatrix[tierKey][interval][currency];
+    const planCode = selectedPlan.planCode;
 
     if (!planCode) {
       return NextResponse.json(
@@ -144,6 +171,17 @@ export async function POST(req: NextRequest) {
         },
         { status: 500 }
       );
+    }
+
+    let resolvedTenantId = body.tenantId ?? null;
+    if (!resolvedTenantId) {
+      const { data: membership } = await supabase
+        .from('tenant_members')
+        .select('tenant_id')
+        .eq('user_id', user.id)
+        .limit(1)
+        .maybeSingle();
+      resolvedTenantId = membership?.tenant_id ?? null;
     }
 
     const appUrl =
@@ -167,7 +205,7 @@ export async function POST(req: NextRequest) {
           tier: tierKey,
           interval,
           user_id: user.id,
-          tenant_id: body.tenantId ?? null,
+          tenant_id: resolvedTenantId,
         },
       }),
     });

@@ -73,7 +73,7 @@ export default function PaymentRecoveryPage() {
         if (error || !data || data.length === 0) {
           setInvoice(null);
         } else {
-          const item = data[0];
+          const item = data[0] as InvoiceDetails;
           setInvoice(item);
           if (item.status === 'recovered') {
             setIsSuccess(true);
@@ -112,10 +112,17 @@ export default function PaymentRecoveryPage() {
 
   // 3. Paystack Inline Checkout Trigger
   const handlePaystackPayment = async () => {
-    const publicKey = invoice?.paystack_public_key?.trim();
+    if (isProcessingPayment) return;
 
-    if (!invoice || !publicKey) {
-      setErrorMessage('Payment gateway is currently unconfigured. Please contact support.');
+    const publicKey = invoice?.paystack_public_key?.trim();
+    const customerEmail = invoice?.customer_email?.trim();
+
+    if (!invoice || !publicKey || !customerEmail) {
+      setErrorMessage(
+        !customerEmail
+          ? 'Customer email is missing on this recovery invoice. Please contact support.'
+          : 'Payment gateway is currently unconfigured. Please contact support.'
+      );
       return;
     }
 
@@ -134,7 +141,7 @@ export default function PaymentRecoveryPage() {
 
       popup.newTransaction({
         key: publicKey,
-        email: invoice.customer_email,
+        email: customerEmail,
         amount: subunitAmount,
         currency: safeCurrency,
         onSuccess: async (tx: PaystackTransactionResult) => {
@@ -157,9 +164,10 @@ export default function PaymentRecoveryPage() {
               throw new Error(serverError);
             }
 
+            setIsProcessingPayment(false);
             startTransition(() => {
               setIsSuccess(true);
-              setIsProcessingPayment(false);
+              setInvoice((prev) => (prev ? { ...prev, status: 'recovered' } : prev));
             });
           } catch (confirmErr: unknown) {
             const msg = confirmErr instanceof Error ? confirmErr.message : 'Confirmation error';
@@ -211,54 +219,9 @@ export default function PaymentRecoveryPage() {
   }
 
   // ==========================================
-  // STATE 2: EXPIRED OR INVALID TOKEN
+  // STATE 2: PAYMENT ALREADY RECOVERED / SUCCESS CONFIRMATION
   // ==========================================
-  if (!invoice || invoice.is_expired) {
-    return (
-      <div className="flex min-h-screen w-full flex-col bg-neutral-950 text-neutral-100">
-        <main className="flex flex-1 items-center justify-center p-4">
-          <div className="w-full max-w-md bg-neutral-900 border border-neutral-800 rounded-2xl p-6 sm:p-8 shadow-2xl text-center">
-            <div className="w-14 h-14 bg-red-500/10 border border-red-500/20 text-red-400 rounded-2xl mx-auto flex items-center justify-center mb-5">
-              <svg className="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth="2"
-                  d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
-                />
-              </svg>
-            </div>
-            <h1 className="text-xl font-bold tracking-tight text-neutral-100 mb-2">
-              {invoice?.is_expired ? 'Recovery Link Expired' : 'Invalid Payment Link'}
-            </h1>
-            <p className="text-sm text-neutral-400 leading-relaxed mb-6">
-              {invoice?.is_expired
-                ? 'This recovery link has expired for your security. Please request a new link or contact the billing team.'
-                : 'This payment authorization link is invalid or no longer active. Check your email for the latest notification.'}
-            </p>
-            {invoice?.support_email ? (
-              <a
-                href={`mailto:${invoice.support_email}`}
-                className="inline-flex items-center justify-center w-full px-5 py-3 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-sm font-medium transition"
-              >
-                Contact {invoice.business_name || 'Support'}
-              </a>
-            ) : (
-              <div className="text-xs text-neutral-500">
-                Please contact the service provider directly.
-              </div>
-            )}
-          </div>
-        </main>
-        <SiteFooter compact />
-      </div>
-    );
-  }
-
-  // ==========================================
-  // STATE 3: PAYMENT ALREADY RECOVERED / SUCCESS CONFIRMATION
-  // ==========================================
-  if (isSuccess || invoice.status === 'recovered') {
+  if (invoice && (isSuccess || invoice.status === 'recovered')) {
     const supportHref = invoice.support_email
       ? `mailto:${invoice.support_email}`
       : 'mailto:contact@wisorainnovations.com';
@@ -306,6 +269,51 @@ export default function PaymentRecoveryPage() {
             >
               Need an invoice receipt? Contact billing
             </a>
+          </div>
+        </main>
+        <SiteFooter compact />
+      </div>
+    );
+  }
+
+  // ==========================================
+  // STATE 3: EXPIRED OR INVALID TOKEN
+  // ==========================================
+  if (!invoice || invoice.is_expired) {
+    return (
+      <div className="flex min-h-screen w-full flex-col bg-neutral-950 text-neutral-100">
+        <main className="flex flex-1 items-center justify-center p-4">
+          <div className="w-full max-w-md bg-neutral-900 border border-neutral-800 rounded-2xl p-6 sm:p-8 shadow-2xl text-center">
+            <div className="w-14 h-14 bg-red-500/10 border border-red-500/20 text-red-400 rounded-2xl mx-auto flex items-center justify-center mb-5">
+              <svg className="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth="2"
+                  d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"
+                />
+              </svg>
+            </div>
+            <h1 className="text-xl font-bold tracking-tight text-neutral-100 mb-2">
+              {invoice?.is_expired ? 'Recovery Link Expired' : 'Invalid Payment Link'}
+            </h1>
+            <p className="text-sm text-neutral-400 leading-relaxed mb-6">
+              {invoice?.is_expired
+                ? 'This recovery link has expired for your security. Please request a new link or contact the billing team.'
+                : 'This payment authorization link is invalid or no longer active. Check your email for the latest notification.'}
+            </p>
+            {invoice?.support_email ? (
+              <a
+                href={`mailto:${invoice.support_email}`}
+                className="inline-flex items-center justify-center w-full px-5 py-3 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-sm font-medium transition"
+              >
+                Contact {invoice.business_name || 'Support'}
+              </a>
+            ) : (
+              <div className="text-xs text-neutral-500">
+                Please contact the service provider directly.
+              </div>
+            )}
           </div>
         </main>
         <SiteFooter compact />

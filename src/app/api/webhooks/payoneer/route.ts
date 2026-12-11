@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { normalizeFailureReason } from '@/lib/dunning/failure-reasons';
 import { ingestPaymentFailure } from '@/lib/dunning/ingest-failure';
+import type { Database } from '@/types/database.types';
 import type {
   GatewayMode,
   NormalizedPaymentFailureEvent,
@@ -29,6 +30,18 @@ const FAILURE_STATUSES = new Set([
   'payout_failed',
   'error',
 ]);
+
+const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
+
+function getServiceRoleClient() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !serviceKey) return null;
+
+  return createClient<Database>(url, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
 
 function extractSignature(req: Request): string | null {
   for (const headerName of SIGNATURE_HEADERS) {
@@ -71,46 +84,77 @@ function verifyHmacSha256(
   return false;
 }
 
-function resolveMode(payload: Record<string, unknown>, req: Request): GatewayMode {
+function resolveMode(
+  payload: Record<string, unknown>,
+  dataObj: Record<string, unknown>,
+  req: Request
+): GatewayMode {
   const urlMode = new URL(req.url).searchParams.get('mode')?.toLowerCase();
   if (urlMode === 'live' || urlMode === 'test') return urlMode;
 
-  if (payload.livemode === true || String(payload.mode ?? '').toLowerCase() === 'live') {
+  if (
+    payload.livemode === true ||
+    dataObj.livemode === true ||
+    String(dataObj.mode ?? payload.mode ?? '').toLowerCase() === 'live'
+  ) {
     return 'live';
   }
-  const envStr = String(payload.environment ?? '').toLowerCase();
+  const envStr = String(dataObj.environment ?? payload.environment ?? '').toLowerCase();
   if (envStr.includes('prod') || envStr.includes('live')) {
     return 'live';
   }
   return 'test';
 }
 
+function resolveTenantId(
+  req: Request,
+  payload: Record<string, unknown>,
+  dataObj: Record<string, unknown>
+): string | null {
+  const url = new URL(req.url);
+  const fromQuery = url.searchParams.get('tenantId')?.trim();
+  if (fromQuery) return fromQuery;
+
+  const metadataObj =
+    typeof dataObj.metadata === 'object' && dataObj.metadata !== null
+      ? (dataObj.metadata as Record<string, unknown>)
+      : typeof payload.metadata === 'object' && payload.metadata !== null
+        ? (payload.metadata as Record<string, unknown>)
+        : null;
+
+  const fromMeta =
+    typeof metadataObj?.tenant_id === 'string'
+      ? metadataObj.tenant_id.trim()
+      : typeof metadataObj?.tenantId === 'string'
+        ? metadataObj.tenantId.trim()
+        : '';
+
+  return fromMeta || null;
+}
+
 async function resolvePayoneerSecret(
   tenantId: string | null,
   mode: GatewayMode
-): Promise<{ tenantId: string | null; webhookSecret: string | null }> {
-  if (
-    tenantId &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.SUPABASE_SERVICE_ROLE_KEY
-  ) {
-    const supabase = createClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL,
-      process.env.SUPABASE_SERVICE_ROLE_KEY,
-      { auth: { persistSession: false, autoRefreshToken: false } }
-    );
+): Promise<{ webhookSecret: string | null }> {
+  const supabase = getServiceRoleClient();
 
+  if (tenantId && supabase) {
     const { data: conn } = await supabase
       .from('tenant_gateway_connections')
-      .select('webhook_secret, secret_key')
+      .select('webhook_secret, secret_key, status')
       .eq('tenant_id', tenantId)
       .eq('provider', 'payoneer')
       .eq('mode', mode)
       .maybeSingle();
 
-    const dbSecret = conn?.webhook_secret || conn?.secret_key || null;
+    if (conn?.status === 'disabled') {
+      return { webhookSecret: null };
+    }
+
+    const dbSecret =
+      conn?.webhook_secret?.trim() || conn?.secret_key?.trim() || null;
     if (dbSecret) {
-      return { tenantId, webhookSecret: dbSecret };
+      return { webhookSecret: dbSecret };
     }
   }
 
@@ -123,29 +167,27 @@ async function resolvePayoneerSecret(
         process.env.PAYONEER_WEBHOOK_SECRET ||
         null;
 
-  return { tenantId, webhookSecret: envSecret };
+  return { webhookSecret: envSecret?.trim() || null };
 }
 
 function parseAmountMinor(rawObj: Record<string, unknown>, currency: string): number {
   if (typeof rawObj.amount_minor === 'number' && Number.isFinite(rawObj.amount_minor)) {
-    return Math.round(rawObj.amount_minor);
+    return Math.max(0, Math.round(rawObj.amount_minor));
   }
   if (typeof rawObj.amount_cents === 'number' && Number.isFinite(rawObj.amount_cents)) {
-    return Math.round(rawObj.amount_cents);
+    return Math.max(0, Math.round(rawObj.amount_cents));
   }
 
   const rawAmount = rawObj.amount ?? rawObj.total_amount ?? rawObj.payment_amount ?? 0;
   const numeric = typeof rawAmount === 'number' ? rawAmount : Number(rawAmount);
   if (!Number.isFinite(numeric)) return 0;
 
-  // Zero-decimal currencies (e.g., JPY, KRW) do not multiply by 100
-  const zeroDecimal = new Set(['JPY', 'KRW']);
-  const factor = zeroDecimal.has(currency.toUpperCase()) ? 1 : 100;
+  const factor = ZERO_DECIMAL_CURRENCIES.has(currency.toUpperCase()) ? 1 : 100;
 
   if (typeof rawAmount === 'string' && !rawAmount.includes('.')) {
-    return Math.round(numeric);
+    return Math.max(0, Math.round(numeric));
   }
-  return Math.round(numeric * factor);
+  return Math.max(0, Math.round(numeric * factor));
 }
 
 function mapPayoneerFailureToNormalizedEvent(
@@ -179,9 +221,12 @@ function mapPayoneerFailureToNormalizedEvent(
     return null;
   }
 
-  const currency = String(
-    dataObj.currency ?? dataObj.currency_code ?? payload.currency ?? 'USD'
-  ).toUpperCase();
+  const currency =
+    String(
+      dataObj.currency ?? dataObj.currency_code ?? payload.currency ?? 'USD'
+    )
+      .trim()
+      .toUpperCase() || 'USD';
   const amountMinor = parseAmountMinor(dataObj, currency);
 
   const externalEventId = String(
@@ -203,43 +248,50 @@ function mapPayoneerFailureToNormalizedEvent(
   );
 
   const customerEmail =
-    typeof dataObj.customer_email === 'string'
-      ? dataObj.customer_email
-      : typeof dataObj.email === 'string'
-        ? dataObj.email
-        : typeof dataObj.payee_email === 'string'
-          ? dataObj.payee_email
+    typeof dataObj.customer_email === 'string' && dataObj.customer_email.trim()
+      ? dataObj.customer_email.trim()
+      : typeof dataObj.email === 'string' && dataObj.email.trim()
+        ? dataObj.email.trim()
+        : typeof dataObj.payee_email === 'string' && dataObj.payee_email.trim()
+          ? dataObj.payee_email.trim()
           : null;
 
+  const customerName =
+    typeof dataObj.customer_name === 'string' && dataObj.customer_name.trim()
+      ? dataObj.customer_name.trim()
+      : typeof dataObj.payee_name === 'string' && dataObj.payee_name.trim()
+        ? dataObj.payee_name.trim()
+        : null;
+
   const customerExternalId =
-    typeof dataObj.payee_id === 'string'
-      ? dataObj.payee_id
-      : typeof dataObj.customer_id === 'string'
-        ? dataObj.customer_id
-        : typeof dataObj.account_id === 'string'
-          ? dataObj.account_id
+    typeof dataObj.payee_id === 'string' && dataObj.payee_id.trim()
+      ? dataObj.payee_id.trim()
+      : typeof dataObj.customer_id === 'string' && dataObj.customer_id.trim()
+        ? dataObj.customer_id.trim()
+        : typeof dataObj.account_id === 'string' && dataObj.account_id.trim()
+          ? dataObj.account_id.trim()
           : null;
 
   const rawFailureCode =
-    typeof dataObj.failure_code === 'string'
-      ? dataObj.failure_code
-      : typeof dataObj.decline_code === 'string'
-        ? dataObj.decline_code
-        : typeof dataObj.result_code === 'string'
-          ? dataObj.result_code
-          : typeof dataObj.code === 'string'
-            ? dataObj.code
+    typeof dataObj.failure_code === 'string' && dataObj.failure_code.trim()
+      ? dataObj.failure_code.trim()
+      : typeof dataObj.decline_code === 'string' && dataObj.decline_code.trim()
+        ? dataObj.decline_code.trim()
+        : typeof dataObj.result_code === 'string' && dataObj.result_code.trim()
+          ? dataObj.result_code.trim()
+          : typeof dataObj.code === 'string' && dataObj.code.trim()
+            ? dataObj.code.trim()
             : status || null;
 
   const rawFailureMessage =
-    typeof dataObj.failure_reason === 'string'
-      ? dataObj.failure_reason
-      : typeof dataObj.failure_message === 'string'
-        ? dataObj.failure_message
-        : typeof dataObj.reason === 'string'
-          ? dataObj.reason
-          : typeof dataObj.message === 'string'
-            ? dataObj.message
+    typeof dataObj.failure_reason === 'string' && dataObj.failure_reason.trim()
+      ? dataObj.failure_reason.trim()
+      : typeof dataObj.failure_message === 'string' && dataObj.failure_message.trim()
+        ? dataObj.failure_message.trim()
+        : typeof dataObj.reason === 'string' && dataObj.reason.trim()
+          ? dataObj.reason.trim()
+          : typeof dataObj.message === 'string' && dataObj.message.trim()
+            ? dataObj.message.trim()
             : null;
 
   const occurredAtRaw =
@@ -267,6 +319,7 @@ function mapPayoneerFailureToNormalizedEvent(
     externalEventId,
     externalReference,
     customerEmail,
+    customerName,
     customerExternalId,
     amountMinor,
     currency,
@@ -275,7 +328,7 @@ function mapPayoneerFailureToNormalizedEvent(
     normalizedReason,
     occurredAt,
     rawPayload: payload,
-  };
+  } as NormalizedPaymentFailureEvent;
 }
 
 export async function POST(req: Request) {
@@ -289,11 +342,14 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
   }
 
-  const mode = resolveMode(payload, req);
-  const url = new URL(req.url);
-  const queryTenantId = url.searchParams.get('tenantId')?.trim() || null;
+  const dataObj =
+    typeof payload.data === 'object' && payload.data !== null
+      ? (payload.data as Record<string, unknown>)
+      : payload;
 
-  const { tenantId, webhookSecret } = await resolvePayoneerSecret(queryTenantId, mode);
+  const mode = resolveMode(payload, dataObj, req);
+  const tenantId = resolveTenantId(req, payload, dataObj);
+  const { webhookSecret } = await resolvePayoneerSecret(tenantId, mode);
 
   if (!webhookSecret) {
     return NextResponse.json(
@@ -309,7 +365,7 @@ export async function POST(req: Request) {
 
   if (!tenantId) {
     return NextResponse.json(
-      { error: 'Missing tenantId query parameter' },
+      { error: 'Missing tenantId query parameter or metadata.tenant_id' },
       { status: 400 }
     );
   }

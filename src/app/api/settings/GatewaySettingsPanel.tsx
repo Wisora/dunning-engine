@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import type { GatewayMode, GatewayProvider } from '@/lib/dunning/types';
 
 export interface GatewayConnectionFormState {
@@ -9,9 +9,11 @@ export interface GatewayConnectionFormState {
   publicKey: string;
   secretKey: string;
   webhookSecret: string;
+  accountEmail?: string;
   payoneerProgramId: string;
   payoneerAccountRef: string;
   enabled: boolean;
+  config?: Record<string, unknown>;
 }
 
 interface Props {
@@ -27,6 +29,42 @@ const PROVIDERS: { id: GatewayProvider; label: string; summary: string }[] = [
   { id: 'payoneer', label: 'Payoneer', summary: 'Cross-border B2B & international payouts/collections' },
 ];
 
+function isEmailValue(value: string): boolean {
+  return value.includes('@');
+}
+
+function normalizeConnection(
+  raw: GatewayConnectionFormState | undefined,
+  provider: GatewayProvider,
+  mode: GatewayMode
+): GatewayConnectionFormState {
+  const cfg = raw?.config && typeof raw.config === 'object' ? raw.config : {};
+  const rawPublicKey = (raw?.publicKey ?? '').trim();
+  const publicKeyIsEmail = isEmailValue(rawPublicKey);
+  const safePublicKey = publicKeyIsEmail ? '' : rawPublicKey;
+
+  const configEmail = typeof cfg.account_email === 'string' ? cfg.account_email.trim() : '';
+  const explicitEmail = (raw?.accountEmail ?? '').trim();
+  const emailFromPublicField = publicKeyIsEmail ? rawPublicKey : '';
+
+  return {
+    provider,
+    mode,
+    publicKey: safePublicKey,
+    secretKey: (raw?.secretKey ?? '').trim(),
+    webhookSecret: (raw?.webhookSecret ?? '').trim(),
+    accountEmail: explicitEmail || configEmail || emailFromPublicField,
+    payoneerProgramId:
+      (raw?.payoneerProgramId ??
+        (typeof cfg.program_id === 'string' ? cfg.program_id : '')).trim(),
+    payoneerAccountRef:
+      (raw?.payoneerAccountRef ??
+        (typeof cfg.account_ref === 'string' ? cfg.account_ref : '')).trim(),
+    enabled: raw?.enabled ?? true,
+    config: cfg,
+  };
+}
+
 export default function GatewaySettingsPanel({
   tenantId,
   baseUrl = 'https://dunningengine.wisorainnovations.com',
@@ -38,30 +76,73 @@ export default function GatewaySettingsPanel({
   const [connections, setConnections] =
     useState<Record<string, GatewayConnectionFormState>>(initialConnections);
   const [saving, setSaving] = useState(false);
+  const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const key = `${provider}:${mode}`;
-  const current: GatewayConnectionFormState = connections[key] ?? {
-    provider,
-    mode,
-    publicKey: '',
-    secretKey: '',
-    webhookSecret: '',
-    payoneerProgramId: '',
-    payoneerAccountRef: '',
-    enabled: true,
-  };
+  useEffect(() => {
+    setConnections((prev) => ({
+      ...initialConnections,
+      ...prev,
+    }));
+  }, [initialConnections]);
 
-  const webhookUrl = `${baseUrl}/api/webhooks/${provider}?tenantId=${tenantId}`;
+  useEffect(() => {
+    setConnections(initialConnections);
+  }, [tenantId]);
+
+  const key = `${provider}:${mode}`;
+  const current = normalizeConnection(connections[key], provider, mode);
+
+  const webhookUrl = `${baseUrl}/api/webhooks/${provider}?tenantId=${encodeURIComponent(tenantId)}`;
 
   function updateField<K extends keyof GatewayConnectionFormState>(
     field: K,
     value: GatewayConnectionFormState[K]
   ) {
-    setConnections((prev) => ({
-      ...prev,
-      [key]: { ...current, provider, mode, [field]: value },
-    }));
+    if (field === 'publicKey' && typeof value === 'string' && isEmailValue(value)) {
+      const trimmedEmail = value.trim();
+      setConnections((prev) => {
+        const base = normalizeConnection(prev[key], provider, mode);
+        return {
+          ...prev,
+          [key]: {
+            ...base,
+            provider,
+            mode,
+            publicKey: '',
+            accountEmail: trimmedEmail,
+          },
+        };
+      });
+      setMessage({
+        type: 'err',
+        text: 'Email addresses cannot be placed in Public Key—moved to Account / Contact Email.',
+      });
+      return;
+    }
+
+    setConnections((prev) => {
+      const base = normalizeConnection(prev[key], provider, mode);
+      return {
+        ...prev,
+        [key]: {
+          ...base,
+          provider,
+          mode,
+          [field]: value,
+        },
+      };
+    });
+  }
+
+  async function handleCopyWebhook() {
+    try {
+      await navigator.clipboard?.writeText(webhookUrl);
+      setCopiedWebhook(true);
+      setTimeout(() => setCopiedWebhook(false), 2000);
+    } catch {
+      setMessage({ type: 'err', text: 'Could not copy webhook URL to clipboard.' });
+    }
   }
 
   async function handleSave(e: React.FormEvent) {
@@ -69,35 +150,75 @@ export default function GatewaySettingsPanel({
     setSaving(true);
     setMessage(null);
 
+    const cleanPublicKey = isEmailValue(current.publicKey.trim())
+      ? ''
+      : current.publicKey.trim();
+    const cleanSecretKey = current.secretKey.trim();
+    const cleanWebhookSecret = current.webhookSecret.trim();
+    const cleanAccountEmail =
+      (current.accountEmail ?? '').trim() ||
+      (isEmailValue(current.publicKey.trim()) ? current.publicKey.trim() : '');
+    const cleanProgramId = current.payoneerProgramId.trim();
+    const cleanAccountRef = current.payoneerAccountRef.trim();
+
+    if (isEmailValue(current.publicKey.trim())) {
+      setSaving(false);
+      setMessage({
+        type: 'err',
+        text: 'Public Key cannot be an email address. Enter your API public key in Public Key and keep emails in Account Email.',
+      });
+      return;
+    }
+
     try {
       const res = await fetch('/api/settings', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           gatewayConnection: {
+            tenantId,
             provider,
             mode,
-            publicKey: current.publicKey.trim(),
-            secretKey: current.secretKey.trim(),
-            webhookSecret: current.webhookSecret.trim(),
+            accountEmail: cleanAccountEmail || null,
+            publicKey: cleanPublicKey,
+            secretKey: cleanSecretKey,
+            webhookSecret: cleanWebhookSecret,
+            enabled: current.enabled,
             status: current.enabled ? 'active' : 'disabled',
             config: {
-              program_id: current.payoneerProgramId.trim() || null,
-              account_ref: current.payoneerAccountRef.trim() || null,
+              ...(current.config ?? {}),
+              account_email: cleanAccountEmail || null,
+              program_id: cleanProgramId || null,
+              account_ref: cleanAccountRef || null,
             },
           },
         }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setMessage({ type: 'err', text: data.error || 'Error saving gateway connection' });
+        setMessage({
+          type: 'err',
+          text: (data as { error?: string }).error || 'Error saving gateway connection',
+        });
       } else {
+        const savedConn = (data as { connection?: GatewayConnectionFormState }).connection;
+        if (savedConn) {
+          setConnections((prev) => ({
+            ...prev,
+            [key]: normalizeConnection(savedConn, provider, mode),
+          }));
+        }
         setMessage({
           type: 'ok',
-          text: `Saved ${provider.toUpperCase()} (${mode}) connection settings.`,
+          text: `Saved ${provider.toUpperCase()} (${mode}) connection settings — configuration saved.`,
         });
-        onSaved?.();
+        try {
+          onSaved?.();
+        } catch {
+          // Keep save confirmation visible even if parent refresh fails
+        }
       }
     } catch {
       setMessage({ type: 'err', text: 'Network error while saving gateway settings.' });
@@ -155,84 +276,141 @@ export default function GatewaySettingsPanel({
         {PROVIDERS.find((p) => p.id === provider)?.summary} — configuring <strong>{mode}</strong> mode.
       </p>
 
-      {(provider === 'paystack' || provider === 'stripe') && (
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div>
-            <label className="block text-sm font-medium mb-1">
-              {provider === 'stripe' ? 'Publishable Key' : 'Public Key'} ({mode})
-            </label>
-            <input
-              type="text"
-              value={current.publicKey}
-              onChange={(e) => updateField('publicKey', e.target.value)}
-              placeholder={mode === 'test' ? 'pk_test_...' : 'pk_live_...'}
-              className="w-full rounded-lg border px-3 py-2 text-sm"
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-medium mb-1">
-              Secret Key ({mode})
-            </label>
-            <input
-              type="password"
-              value={current.secretKey}
-              onChange={(e) => updateField('secretKey', e.target.value)}
-              placeholder={mode === 'test' ? 'sk_test_...' : 'sk_live_...'}
-              className="w-full rounded-lg border px-3 py-2 text-sm"
-            />
-          </div>
-        </div>
-      )}
-
-      {provider === 'stripe' && (
-        <div>
-          <label className="block text-sm font-medium mb-1">
-            Webhook Signing Secret ({mode})
+      <div className="grid gap-4 sm:grid-cols-2">
+        <div className="sm:col-span-2">
+          <label
+            htmlFor={`gateway-account-email-${provider}-${mode}`}
+            className="block text-sm font-medium mb-1"
+          >
+            Account / Contact Email ({mode})
           </label>
           <input
-            type="password"
-            value={current.webhookSecret}
-            onChange={(e) => updateField('webhookSecret', e.target.value)}
-            placeholder="whsec_..."
+            id={`gateway-account-email-${provider}-${mode}`}
+            type="email"
+            value={current.accountEmail ?? ''}
+            onChange={(e) => updateField('accountEmail', e.target.value)}
+            placeholder={`account@${provider}.example.com`}
             className="w-full rounded-lg border px-3 py-2 text-sm"
           />
+          <p className="mt-1 text-xs text-gray-500">
+            Dedicated email field for this gateway account—kept separate from API public and secret keys.
+          </p>
         </div>
-      )}
 
-      {provider === 'payoneer' && (
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div>
-            <label className="block text-sm font-medium mb-1">Program / Partner ID</label>
-            <input
-              type="text"
-              value={current.payoneerProgramId}
-              onChange={(e) => updateField('payoneerProgramId', e.target.value)}
-              placeholder="e.g. 1000..."
-              className="w-full rounded-lg border px-3 py-2 text-sm"
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-medium mb-1">Payee / Account Reference</label>
-            <input
-              type="text"
-              value={current.payoneerAccountRef}
-              onChange={(e) => updateField('payoneerAccountRef', e.target.value)}
-              placeholder="e.g. billing@yourglobaldomain.com"
-              className="w-full rounded-lg border px-3 py-2 text-sm"
-            />
-          </div>
+        {(provider === 'paystack' || provider === 'stripe') && (
+          <>
+            <div>
+              <label
+                htmlFor={`gateway-public-key-${provider}-${mode}`}
+                className="block text-sm font-medium mb-1"
+              >
+                {provider === 'stripe' ? 'Publishable Key' : 'Public Key'} ({mode})
+              </label>
+              <input
+                id={`gateway-public-key-${provider}-${mode}`}
+                type="text"
+                inputMode="text"
+                autoComplete="off"
+                value={isEmailValue(current.publicKey) ? '' : current.publicKey}
+                onChange={(e) => updateField('publicKey', e.target.value)}
+                placeholder={mode === 'test' ? 'pk_test_...' : 'pk_live_...'}
+                className="w-full rounded-lg border px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor={`gateway-secret-key-${provider}-${mode}`}
+                className="block text-sm font-medium mb-1"
+              >
+                Secret Key ({mode})
+              </label>
+              <input
+                id={`gateway-secret-key-${provider}-${mode}`}
+                type="password"
+                value={current.secretKey}
+                onChange={(e) => updateField('secretKey', e.target.value)}
+                placeholder={mode === 'test' ? 'sk_test_...' : 'sk_live_...'}
+                className="w-full rounded-lg border px-3 py-2 text-sm"
+              />
+            </div>
+          </>
+        )}
+
+        {provider === 'stripe' && (
           <div className="sm:col-span-2">
-            <label className="block text-sm font-medium mb-1">Webhook / API Secret</label>
+            <label
+              htmlFor={`gateway-webhook-secret-stripe-${mode}`}
+              className="block text-sm font-medium mb-1"
+            >
+              Webhook Signing Secret ({mode})
+            </label>
             <input
+              id={`gateway-webhook-secret-stripe-${mode}`}
               type="password"
               value={current.webhookSecret}
               onChange={(e) => updateField('webhookSecret', e.target.value)}
-              placeholder="Enter Payoneer webhook secret"
+              placeholder="whsec_..."
               className="w-full rounded-lg border px-3 py-2 text-sm"
             />
           </div>
-        </div>
-      )}
+        )}
+
+        {provider === 'payoneer' && (
+          <>
+            <div>
+              <label
+                htmlFor={`gateway-payoneer-program-${mode}`}
+                className="block text-sm font-medium mb-1"
+              >
+                Program / Partner ID
+              </label>
+              <input
+                id={`gateway-payoneer-program-${mode}`}
+                type="text"
+                value={current.payoneerProgramId}
+                onChange={(e) => updateField('payoneerProgramId', e.target.value)}
+                placeholder="e.g. 1000..."
+                className="w-full rounded-lg border px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor={`gateway-payoneer-ref-${mode}`}
+                className="block text-sm font-medium mb-1"
+              >
+                Payee / Account Reference
+              </label>
+              <input
+                id={`gateway-payoneer-ref-${mode}`}
+                type="text"
+                value={current.payoneerAccountRef}
+                onChange={(e) => updateField('payoneerAccountRef', e.target.value)}
+                placeholder="e.g. PAYONEER-REF-001"
+                className="w-full rounded-lg border px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label
+                htmlFor={`gateway-webhook-secret-payoneer-${mode}`}
+                className="block text-sm font-medium mb-1"
+              >
+                Webhook / API Secret
+              </label>
+              <input
+                id={`gateway-webhook-secret-payoneer-${mode}`}
+                type="password"
+                value={current.webhookSecret}
+                onChange={(e) => updateField('webhookSecret', e.target.value)}
+                placeholder="Enter Payoneer webhook secret"
+                className="w-full rounded-lg border px-3 py-2 text-sm"
+              />
+            </div>
+          </>
+        )}
+      </div>
 
       <div>
         <label className="block text-sm font-medium mb-1">Webhook Endpoint URL</label>
@@ -245,10 +423,10 @@ export default function GatewaySettingsPanel({
           />
           <button
             type="button"
-            onClick={() => navigator.clipboard?.writeText(webhookUrl)}
+            onClick={handleCopyWebhook}
             className="rounded-lg border px-3 py-2 text-xs font-medium hover:bg-gray-50"
           >
-            Copy
+            {copiedWebhook ? 'Copied!' : 'Copy'}
           </button>
         </div>
       </div>
@@ -273,13 +451,17 @@ export default function GatewaySettingsPanel({
       </div>
 
       {message && (
-        <p
-          className={`text-sm ${
-            message.type === 'ok' ? 'text-green-700' : 'text-red-600'
+        <div
+          role={message.type === 'ok' ? 'status' : 'alert'}
+          aria-live="polite"
+          className={`rounded-lg border px-3.5 py-2.5 text-sm font-medium ${
+            message.type === 'ok'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : 'border-red-200 bg-red-50 text-red-700'
           }`}
         >
-          {message.text}
-        </p>
+          {message.type === 'ok' ? `✓ ${message.text}` : message.text}
+        </div>
       )}
     </form>
   );

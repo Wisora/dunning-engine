@@ -60,6 +60,13 @@ interface Tier {
 }
 
 const CURRENCIES = ['ZAR', 'USD', 'EUR', 'GBP', 'NGN', 'KES'];
+const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
+
+function minorToMajor(amountMinor: number, currency: string): number {
+  const code = (currency || 'ZAR').trim().toUpperCase();
+  const divisor = ZERO_DECIMAL_CURRENCIES.has(code) ? 1 : 100;
+  return Number(amountMinor || 0) / divisor;
+}
 
 const TIERS: Tier[] = [
   {
@@ -193,150 +200,180 @@ export default function FounderDashboard() {
   }, [isSupabaseConfigured]);
 
   // 2. Fetch Workspace Settings (/api/settings) & Dunning Cases
-  const fetchWorkspaceData = useCallback(async (userId: string) => {
-    setDataLoading(true);
-    try {
-      let resolvedTenant: WorkspaceTenant | null = null;
+  const fetchWorkspaceData = useCallback(
+    async (userId: string, accessToken?: string | null) => {
+      setDataLoading(true);
+      try {
+        let resolvedTenant: WorkspaceTenant | null = null;
+        const resolvedToken = accessToken ?? session?.access_token ?? null;
 
-      // Load tenant & multi-gateway connections via server route
-      const settingsRes = await fetch('/api/settings', {
-        method: 'GET',
-        cache: 'no-store',
-      });
+        const settingsRes = await fetch('/api/settings', {
+          method: 'GET',
+          cache: 'no-store',
+          credentials: 'include',
+          headers: resolvedToken
+            ? { Authorization: `Bearer ${resolvedToken}` }
+            : undefined,
+        });
 
-      if (settingsRes.ok) {
-        const settingsJson = (await settingsRes.json()) as {
-          tenant?: WorkspaceTenant;
-          connections?: Record<string, GatewayConnectionFormState>;
-        };
-        if (settingsJson.tenant) {
-          resolvedTenant = settingsJson.tenant;
-          setTenant(settingsJson.tenant);
-          setGatewayConnections(settingsJson.connections ?? {});
-          setWorkspaceForm({
-            businessName: settingsJson.tenant.name || '',
-            defaultCurrency: (settingsJson.tenant.default_currency || 'ZAR').toUpperCase(),
-            payoutEmail: settingsJson.tenant.payout_email || '',
-          });
-        }
-      }
-
-      // Fallback lookup via tenant_members -> tenants if /api/settings did not return a tenant
-      if (!resolvedTenant) {
-        const { data: membership } = await supabase
-          .from('tenant_members')
-          .select('tenant_id')
-          .eq('user_id', userId)
-          .limit(1)
-          .maybeSingle();
-
-        const tenantLookupId = membership?.tenant_id ?? null;
-
-        const { data: tenantRow } = tenantLookupId
-          ? await supabase
-              .from('tenants')
-              .select('*')
-              .eq('id', tenantLookupId)
-              .maybeSingle()
-          : await supabase
-              .from('tenants')
-              .select('*')
-              .eq('user_id', userId)
-              .maybeSingle();
-
-        if (tenantRow) {
-          resolvedTenant = {
-            id: tenantRow.id,
-            name: tenantRow.name || tenantRow.business_name || 'Workspace',
-            default_currency: (
-              tenantRow.default_currency ||
-              tenantRow.currency ||
-              'ZAR'
-            ).toUpperCase(),
-            payout_email: tenantRow.payout_email ?? tenantRow.payoneer_email ?? null,
+        if (settingsRes.ok) {
+          const settingsJson = (await settingsRes.json()) as {
+            tenant?: WorkspaceTenant;
+            connections?: Record<string, GatewayConnectionFormState>;
           };
-          setTenant(resolvedTenant);
-          setWorkspaceForm({
-            businessName: resolvedTenant.name,
-            defaultCurrency: resolvedTenant.default_currency,
-            payoutEmail: resolvedTenant.payout_email || '',
-          });
+          if (settingsJson.tenant) {
+            resolvedTenant = settingsJson.tenant;
+            setTenant(settingsJson.tenant);
+            setGatewayConnections(settingsJson.connections ?? {});
+            setWorkspaceForm({
+              businessName: settingsJson.tenant.name || '',
+              defaultCurrency: (settingsJson.tenant.default_currency || 'ZAR').toUpperCase(),
+              payoutEmail: settingsJson.tenant.payout_email || '',
+            });
+          }
         }
-      }
 
-      if (resolvedTenant?.id) {
-        const { data: caseRows, error: casesErr } = await supabase
-          .from('dunning_cases')
-          .select('*')
-          .eq('tenant_id', resolvedTenant.id)
-          .order('created_at', { ascending: false });
+        if (!resolvedTenant) {
+          const { data: membership } = await supabase
+            .from('tenant_members')
+            .select('tenant_id')
+            .eq('user_id', userId)
+            .limit(1)
+            .maybeSingle();
 
-        if (!casesErr && caseRows) {
-          setCases(caseRows as DunningCaseRow[]);
-        } else {
-          const { data: legacyInvoices, error: legacyErr } = await supabase
-            .from('failed_invoices')
+          const tenantLookupId = membership?.tenant_id ?? null;
+
+          const { data: tenantRow } = tenantLookupId
+            ? await supabase
+                .from('tenants')
+                .select('*')
+                .eq('id', tenantLookupId)
+                .maybeSingle()
+            : await supabase
+                .from('tenants')
+                .select('*')
+                .eq('user_id', userId)
+                .maybeSingle();
+
+          if (tenantRow) {
+            resolvedTenant = {
+              id: tenantRow.id,
+              name: tenantRow.name || tenantRow.business_name || 'Workspace',
+              default_currency: (
+                tenantRow.default_currency ||
+                tenantRow.currency ||
+                'ZAR'
+              ).toUpperCase(),
+              payout_email: tenantRow.payout_email ?? tenantRow.payoneer_email ?? null,
+            };
+            setTenant(resolvedTenant);
+            setWorkspaceForm({
+              businessName: resolvedTenant.name,
+              defaultCurrency: resolvedTenant.default_currency,
+              payoutEmail: resolvedTenant.payout_email || '',
+            });
+          }
+        }
+
+        if (resolvedTenant?.id) {
+          const { data: caseRows, error: casesErr } = await supabase
+            .from('dunning_cases')
             .select('*')
             .eq('tenant_id', resolvedTenant.id)
             .order('created_at', { ascending: false });
 
-          if (legacyErr) throw legacyErr;
+          if (!casesErr && caseRows) {
+            setCases(caseRows as DunningCaseRow[]);
+          } else {
+            const { data: legacyInvoices, error: legacyErr } = await supabase
+              .from('failed_invoices')
+              .select('*')
+              .eq('tenant_id', resolvedTenant.id)
+              .order('created_at', { ascending: false });
 
-          const mappedCases: DunningCaseRow[] = (legacyInvoices || []).map((inv) => ({
-            id: inv.id,
-            tenant_id: inv.tenant_id,
-            provider: 'paystack',
-            mode: 'test',
-            external_invoice_id:
-              inv.paystack_invoice_code ?? inv.paystack_transaction_reference ?? inv.id,
-            external_customer_id: inv.paystack_customer_code ?? null,
-            customer_email: inv.customer_email,
-            customer_name: inv.customer_name,
-            amount_minor: Math.round(Number(inv.amount || 0) * 100),
-            recovered_amount_minor:
-              inv.status === 'recovered' ? Math.round(Number(inv.amount || 0) * 100) : 0,
-            currency: inv.currency || resolvedTenant!.default_currency,
-            status: inv.status,
-            failure_code: 'payment_failed',
-            failure_reason: null,
-            attempt_count: inv.attempt_count,
-            next_retry_at: null,
-            created_at: inv.created_at,
-            updated_at: inv.updated_at,
-            recovery_token: inv.recovery_token,
-          }));
-          setCases(mappedCases);
+            if (legacyErr) throw legacyErr;
+
+            const mappedCases: DunningCaseRow[] = (legacyInvoices || []).map((inv) => {
+              const majorAmount = Number(inv.amount || 0);
+              const minorUnits = ZERO_DECIMAL_CURRENCIES.has(
+                (inv.currency || 'ZAR').toUpperCase()
+              )
+                ? Math.round(majorAmount)
+                : Math.round(majorAmount * 100);
+
+              return {
+                id: inv.id,
+                tenant_id: inv.tenant_id,
+                provider: 'paystack',
+                mode: 'test',
+                external_invoice_id:
+                  inv.paystack_invoice_code ?? inv.paystack_transaction_reference ?? inv.id,
+                external_customer_id: inv.paystack_customer_code ?? null,
+                customer_email: inv.customer_email,
+                customer_name: inv.customer_name,
+                amount_minor: minorUnits,
+                recovered_amount_minor: inv.status === 'recovered' ? minorUnits : 0,
+                currency: inv.currency || resolvedTenant!.default_currency,
+                status: inv.status,
+                failure_code: 'payment_failed',
+                failure_reason: null,
+                attempt_count: inv.attempt_count,
+                next_retry_at: null,
+                created_at: inv.created_at,
+                updated_at: inv.updated_at,
+                recovery_token: inv.recovery_token,
+              };
+            });
+            setCases(mappedCases);
+          }
         }
+      } catch (err: unknown) {
+        console.error('Error fetching dashboard data:', err);
+      } finally {
+        setDataLoading(false);
       }
-    } catch (err: unknown) {
-      console.error('Error fetching dashboard data:', err);
-    } finally {
-      setDataLoading(false);
-    }
-  }, []);
+    },
+    [session?.access_token]
+  );
 
   useEffect(() => {
     if (session?.user?.id) {
-      fetchWorkspaceData(session.user.id);
+      fetchWorkspaceData(session.user.id, session.access_token);
     }
   }, [session, fetchWorkspaceData]);
 
   // 3. Computed KPI Metrics & Filtered Cases
   const metrics = useMemo(() => {
-    const recovered = cases
-      .filter((c) => c.status === 'recovered')
-      .reduce((sum, c) => sum + Number(c.recovered_amount_minor || c.amount_minor || 0) / 100, 0);
+    const recoveredByCurrency: Record<string, number> = {};
+    const atRiskByCurrency: Record<string, number> = {};
 
-    const pendingAtRisk = cases
-      .filter((c) => c.status === 'pending' || c.status === 'retrying')
-      .reduce((sum, c) => sum + Number(c.amount_minor || 0) / 100, 0);
+    for (const c of cases) {
+      const code = (c.currency || tenant?.default_currency || 'ZAR').trim().toUpperCase();
+      if (c.status === 'recovered') {
+        const minor =
+          c.recovered_amount_minor && c.recovered_amount_minor > 0
+            ? c.recovered_amount_minor
+            : c.amount_minor;
+        recoveredByCurrency[code] = (recoveredByCurrency[code] ?? 0) + minorToMajor(minor, code);
+      } else if (c.status === 'pending' || c.status === 'retrying') {
+        atRiskByCurrency[code] =
+          (atRiskByCurrency[code] ?? 0) + minorToMajor(c.amount_minor, code);
+      }
+    }
 
     const totalCount = cases.length;
     const recoveredCount = cases.filter((c) => c.status === 'recovered').length;
-    const recoveryRate = totalCount > 0 ? ((recoveredCount / totalCount) * 100).toFixed(1) : '0';
+    const recoveryRate =
+      totalCount > 0 ? ((recoveredCount / totalCount) * 100).toFixed(1) : '0';
 
-    return { recovered, pendingAtRisk, totalCount, recoveredCount, recoveryRate };
-  }, [cases]);
+    return {
+      recoveredByCurrency,
+      atRiskByCurrency,
+      totalCount,
+      recoveredCount,
+      recoveryRate,
+    };
+  }, [cases, tenant?.default_currency]);
 
   const filteredCases = useMemo(() => {
     const query = invoiceSearch.trim().toLowerCase();
@@ -366,6 +403,29 @@ export default function FounderDashboard() {
       }
     },
     [tenant?.default_currency]
+  );
+
+  const renderCurrencyTotals = useCallback(
+    (totalsByCurrency: Record<string, number>) => {
+      const entries = Object.entries(totalsByCurrency);
+      if (entries.length === 0) {
+        return <span>{formatCurrency(0)}</span>;
+      }
+      if (entries.length === 1) {
+        const [code, amount] = entries[0];
+        return <span>{formatCurrency(amount, code)}</span>;
+      }
+      return (
+        <div className="space-y-1">
+          {entries.map(([code, amount]) => (
+            <div key={code} className="text-xl sm:text-2xl font-bold leading-snug">
+              {formatCurrency(amount, code)}
+            </div>
+          ))}
+        </div>
+      );
+    },
+    [formatCurrency]
   );
 
   // 4. Auth Handlers
@@ -437,9 +497,18 @@ export default function FounderDashboard() {
     setWorkspaceNotification(null);
 
     try {
+      const {
+        data: { session: latestSession },
+      } = await supabase.auth.getSession();
+      const token = latestSession?.access_token ?? session.access_token ?? null;
+
       const res = await fetch('/api/settings', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
         body: JSON.stringify({
           businessName: workspaceForm.businessName.trim(),
           defaultCurrency: (workspaceForm.defaultCurrency || 'ZAR').trim().toUpperCase(),
@@ -456,7 +525,7 @@ export default function FounderDashboard() {
         type: 'success',
         text: 'Workspace profile saved.',
       });
-      await fetchWorkspaceData(session.user.id);
+      await fetchWorkspaceData(session.user.id, token);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Error saving workspace profile.';
       setWorkspaceNotification({ type: 'error', text: msg });
@@ -842,7 +911,7 @@ export default function FounderDashboard() {
                   Total Recovered Revenue
                 </span>
                 <div className="text-2xl sm:text-3xl font-bold text-emerald-400 mt-2">
-                  {formatCurrency(metrics.recovered)}
+                  {renderCurrencyTotals(metrics.recoveredByCurrency)}
                 </div>
                 <p className="text-xs text-neutral-500 mt-1">
                   Settled through automated dunning sequences
@@ -854,7 +923,7 @@ export default function FounderDashboard() {
                   Active Dunning Balance
                 </span>
                 <div className="text-2xl sm:text-3xl font-bold text-amber-400 mt-2">
-                  {formatCurrency(metrics.pendingAtRisk)}
+                  {renderCurrencyTotals(metrics.atRiskByCurrency)}
                 </div>
                 <p className="text-xs text-neutral-500 mt-1">
                   Currently retrying or awaiting customer update
@@ -909,7 +978,7 @@ export default function FounderDashboard() {
                   {session?.user && (
                     <button
                       type="button"
-                      onClick={() => fetchWorkspaceData(session.user.id)}
+                      onClick={() => fetchWorkspaceData(session.user.id, session.access_token)}
                       disabled={dataLoading}
                       className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-xs text-neutral-200 transition disabled:opacity-50"
                     >
@@ -957,7 +1026,7 @@ export default function FounderDashboard() {
                             </span>
                           </td>
                           <td className="py-3.5 px-4 font-semibold text-neutral-100">
-                            {formatCurrency(Number(c.amount_minor || 0) / 100, c.currency)}
+                            {formatCurrency(minorToMajor(c.amount_minor, c.currency), c.currency)}
                           </td>
                           <td className="py-3.5 px-4">
                             <div className="text-neutral-300 font-mono text-[11px]">
@@ -1257,12 +1326,12 @@ export default function FounderDashboard() {
 
               {tenant?.id ? (
                 <GatewaySettingsPanel
-                  key={JSON.stringify(Object.keys(gatewayConnections))}
+                  key={tenant.id}
                   tenantId={tenant.id}
                   initialConnections={gatewayConnections}
                   onSaved={() => {
                     if (session?.user?.id) {
-                      fetchWorkspaceData(session.user.id);
+                      fetchWorkspaceData(session.user.id, session.access_token);
                     }
                   }}
                 />

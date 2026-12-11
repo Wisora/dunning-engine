@@ -1,7 +1,13 @@
 import { NextResponse } from 'next/server';
+import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/server';
+import type { Database } from '@/types/database.types';
 import type { GatewayMode, GatewayProvider } from '@/lib/dunning/types';
 import type { GatewayConnectionFormState } from './GatewaySettingsPanel';
+
+type TenantUpdate = Database['public']['Tables']['tenants']['Update'];
+type GatewayConnectionInsert =
+  Database['public']['Tables']['tenant_gateway_connections']['Insert'];
 
 const VALID_PROVIDERS = new Set<GatewayProvider>(['paystack', 'stripe', 'payoneer']);
 const VALID_MODES = new Set<GatewayMode>(['test', 'live']);
@@ -18,26 +24,69 @@ interface GatewayConnectionRow {
   config: Record<string, unknown> | null;
 }
 
+async function getAuthenticatedSupabase(req: Request) {
+  const authHeader = req.headers.get('authorization');
+  const bearerMatch = authHeader?.match(/^Bearer\s+(.+)$/i);
+  const token = bearerMatch?.[1]?.trim();
+
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+
+  if (token && supabaseUrl && supabaseAnonKey) {
+    const tokenClient = createSupabaseClient<Database>(supabaseUrl, supabaseAnonKey, {
+      global: {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    });
+
+    const {
+      data: { user },
+      error,
+    } = await tokenClient.auth.getUser(token);
+
+    if (!error && user) {
+      return { supabase: tokenClient, user, authError: null };
+    }
+  }
+
+  const cookieClient = await createClient();
+  const {
+    data: { user },
+    error: authError,
+  } = await cookieClient.auth.getUser();
+
+  return { supabase: cookieClient, user, authError };
+}
+
 function rowToFormState(row: GatewayConnectionRow): GatewayConnectionFormState {
   const cfg = row.config ?? {};
+  const rawPublicKey = row.public_key ?? '';
+  const configEmail =
+    typeof cfg.account_email === 'string' ? cfg.account_email.trim() : '';
+  const fallbackEmail =
+    !configEmail && rawPublicKey.includes('@') ? rawPublicKey.trim() : '';
+
   return {
     provider: row.provider,
     mode: row.mode,
-    publicKey: row.public_key ?? '',
+    publicKey: rawPublicKey,
     secretKey: row.secret_key ?? '',
     webhookSecret: row.webhook_secret ?? '',
+    accountEmail: configEmail || fallbackEmail,
     payoneerProgramId: typeof cfg.program_id === 'string' ? cfg.program_id : '',
     payoneerAccountRef: typeof cfg.account_ref === 'string' ? cfg.account_ref : '',
     enabled: row.status !== 'disabled',
   };
 }
 
-export async function GET() {
-  const supabase = await createClient();
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser();
+export async function GET(req: Request) {
+  const { supabase, user, authError } = await getAuthenticatedSupabase(req);
 
   if (authError || !user) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -81,7 +130,7 @@ export async function GET() {
   }
 
   const connections: Record<string, GatewayConnectionFormState> = {};
-  for (const rawRow of (rows ?? []) as GatewayConnectionRow[]) {
+  for (const rawRow of (rows ?? []) as unknown as GatewayConnectionRow[]) {
     if (VALID_PROVIDERS.has(rawRow.provider) && VALID_MODES.has(rawRow.mode)) {
       connections[`${rawRow.provider}:${rawRow.mode}`] = rowToFormState(rawRow);
     }
@@ -95,11 +144,7 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
-  const supabase = await createClient();
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser();
+  const { supabase, user, authError } = await getAuthenticatedSupabase(req);
 
   if (authError || !user) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -123,15 +168,15 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Workspace membership not found' }, { status: 404 });
   }
 
-  const tenantUpdate: Record<string, unknown> = {};
+  const tenantUpdate: TenantUpdate = {};
   if (typeof body.businessName === 'string' && body.businessName.trim()) {
     tenantUpdate.name = body.businessName.trim();
   }
   if (typeof body.defaultCurrency === 'string' && body.defaultCurrency.trim()) {
     tenantUpdate.default_currency = body.defaultCurrency.trim().toUpperCase();
   }
-  if (typeof body.payoneerEmail === 'string' && body.payoneerEmail.trim()) {
-    tenantUpdate.payout_email = body.payoneerEmail.trim();
+  if (typeof body.payoneerEmail === 'string') {
+    tenantUpdate.payout_email = body.payoneerEmail.trim() || null;
   }
 
   if (Object.keys(tenantUpdate).length > 0) {
@@ -160,6 +205,21 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'Invalid gateway mode' }, { status: 400 });
     }
 
+    const { data: existingConn } = await supabase
+      .from('tenant_gateway_connections')
+      .select('config')
+      .eq('tenant_id', membership.tenant_id)
+      .eq('provider', provider)
+      .eq('mode', mode)
+      .maybeSingle();
+
+    const existingConfig =
+      typeof existingConn?.config === 'object' &&
+      existingConn.config !== null &&
+      !Array.isArray(existingConn.config)
+        ? (existingConn.config as Record<string, unknown>)
+        : {};
+
     const publicKey =
       typeof rawConn.publicKey === 'string'
         ? rawConn.publicKey.trim()
@@ -180,23 +240,38 @@ export async function POST(req: Request) {
           : '';
 
     const incomingConfig =
-      typeof rawConn.config === 'object' && rawConn.config !== null
+      typeof rawConn.config === 'object' &&
+      rawConn.config !== null &&
+      !Array.isArray(rawConn.config)
         ? (rawConn.config as Record<string, unknown>)
         : {};
+
+    const accountEmail =
+      typeof rawConn.accountEmail === 'string'
+        ? rawConn.accountEmail.trim() || null
+        : typeof rawConn.account_email === 'string'
+          ? rawConn.account_email.trim() || null
+          : typeof incomingConfig.account_email === 'string'
+            ? incomingConfig.account_email.trim() || null
+            : null;
 
     const programId =
       typeof rawConn.payoneerProgramId === 'string'
         ? rawConn.payoneerProgramId.trim() || null
-        : typeof incomingConfig.program_id === 'string'
-          ? incomingConfig.program_id.trim() || null
-          : null;
+        : typeof rawConn.program_id === 'string'
+          ? rawConn.program_id.trim() || null
+          : typeof incomingConfig.program_id === 'string'
+            ? incomingConfig.program_id.trim() || null
+            : null;
 
     const accountRef =
       typeof rawConn.payoneerAccountRef === 'string'
         ? rawConn.payoneerAccountRef.trim() || null
-        : typeof incomingConfig.account_ref === 'string'
-          ? incomingConfig.account_ref.trim() || null
-          : null;
+        : typeof rawConn.account_ref === 'string'
+          ? rawConn.account_ref.trim() || null
+          : typeof incomingConfig.account_ref === 'string'
+            ? incomingConfig.account_ref.trim() || null
+            : null;
 
     const enabled =
       typeof rawConn.enabled === 'boolean'
@@ -206,33 +281,34 @@ export async function POST(req: Request) {
     const status = !enabled
       ? 'disabled'
       : provider === 'payoneer'
-        ? programId || accountRef || webhookSecret
+        ? programId || accountRef || webhookSecret || accountEmail
           ? 'active'
           : 'pending'
         : publicKey && secretKey
           ? 'active'
           : 'pending';
 
+    const upsertPayload: GatewayConnectionInsert = {
+      tenant_id: membership.tenant_id,
+      provider,
+      mode,
+      public_key: publicKey || null,
+      secret_key: secretKey || null,
+      webhook_secret: webhookSecret || null,
+      status,
+      config: {
+        ...existingConfig,
+        ...incomingConfig,
+        account_email: accountEmail,
+        program_id: programId,
+        account_ref: accountRef,
+      } as GatewayConnectionInsert['config'],
+      updated_at: new Date().toISOString(),
+    };
+
     const { data: savedRow, error: gwError } = await supabase
       .from('tenant_gateway_connections')
-      .upsert(
-        {
-          tenant_id: membership.tenant_id,
-          provider,
-          mode,
-          public_key: publicKey || null,
-          secret_key: secretKey || null,
-          webhook_secret: webhookSecret || null,
-          status,
-          config: {
-            ...incomingConfig,
-            program_id: programId,
-            account_ref: accountRef,
-          },
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'tenant_id,provider,mode' }
-      )
+      .upsert(upsertPayload, { onConflict: 'tenant_id,provider,mode' })
       .select()
       .single();
 
@@ -243,7 +319,7 @@ export async function POST(req: Request) {
     return NextResponse.json({
       ok: true,
       tenantId: membership.tenant_id,
-      connection: rowToFormState(savedRow as GatewayConnectionRow),
+      connection: rowToFormState(savedRow as unknown as GatewayConnectionRow),
     });
   }
 

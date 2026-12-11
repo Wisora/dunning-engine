@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { normalizeFailureReason } from '@/lib/dunning/failure-reasons';
 import { ingestPaymentFailure } from '@/lib/dunning/ingest-failure';
+import type { Database } from '@/types/database.types';
 import type {
   GatewayMode,
   NormalizedPaymentFailureEvent,
@@ -11,13 +12,13 @@ import type {
 export const runtime = 'nodejs';
 
 function getServiceRoleClient() {
-  return createClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL!,
-    process.env.SUPABASE_SERVICE_ROLE_KEY!,
-    {
-      auth: { persistSession: false, autoRefreshToken: false },
-    }
-  );
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !serviceKey) return null;
+
+  return createClient<Database>(url, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
 }
 
 function resolveMode(
@@ -28,37 +29,70 @@ function resolveMode(
   if (domain === 'live') return 'live';
   if (domain === 'test') return 'test';
 
+  const authObj =
+    typeof dataObj.authorization === 'object' && dataObj.authorization !== null
+      ? (dataObj.authorization as Record<string, unknown>)
+      : null;
+
   const keyStr = `${String(dataObj.reference ?? '')} ${String(
-    (dataObj.authorization as Record<string, unknown> | undefined)?.authorization_code ?? ''
+    authObj?.authorization_code ?? ''
   )}`;
   if (keyStr.includes('_live_')) return 'live';
   return 'test';
 }
 
+function resolveTenantId(
+  req: Request,
+  payload: Record<string, unknown>,
+  dataObj: Record<string, unknown>
+): string | null {
+  const url = new URL(req.url);
+  const fromQuery = url.searchParams.get('tenantId')?.trim();
+  if (fromQuery) return fromQuery;
+
+  const metadataObj =
+    typeof dataObj.metadata === 'object' && dataObj.metadata !== null
+      ? (dataObj.metadata as Record<string, unknown>)
+      : typeof payload.metadata === 'object' && payload.metadata !== null
+        ? (payload.metadata as Record<string, unknown>)
+        : null;
+
+  const fromMeta =
+    typeof metadataObj?.tenant_id === 'string'
+      ? metadataObj.tenant_id.trim()
+      : typeof metadataObj?.tenantId === 'string'
+        ? metadataObj.tenantId.trim()
+        : '';
+
+  return fromMeta || null;
+}
+
 async function resolvePaystackSecret(
   tenantId: string | null,
   mode: GatewayMode
-): Promise<{ tenantId: string | null; secretKey: string | null }> {
-  if (
-    tenantId &&
-    process.env.NEXT_PUBLIC_SUPABASE_URL &&
-    process.env.SUPABASE_SERVICE_ROLE_KEY
-  ) {
-    const supabase = getServiceRoleClient();
+): Promise<{ secretKey: string | null; isTenantScoped: boolean }> {
+  const supabase = getServiceRoleClient();
+
+  if (tenantId && supabase) {
     const { data: conn } = await supabase
       .from('tenant_gateway_connections')
-      .select('secret_key')
+      .select('secret_key, status')
       .eq('tenant_id', tenantId)
       .eq('provider', 'paystack')
       .eq('mode', mode)
       .maybeSingle();
 
-    const dbSecret = typeof conn?.secret_key === 'string' && conn.secret_key.trim()
-      ? conn.secret_key.trim()
-      : null;
+    if (conn?.status === 'disabled') {
+      return { secretKey: null, isTenantScoped: true };
+    }
+
+    const dbSecret =
+      typeof conn?.secret_key === 'string' && conn.secret_key.trim()
+        ? conn.secret_key.trim()
+        : null;
 
     if (dbSecret) {
-      return { tenantId, secretKey: dbSecret };
+      return { secretKey: dbSecret, isTenantScoped: true };
     }
   }
 
@@ -67,7 +101,10 @@ async function resolvePaystackSecret(
       ? process.env.PAYSTACK_LIVE_SECRET_KEY || process.env.PAYSTACK_SECRET_KEY || null
       : process.env.PAYSTACK_TEST_SECRET_KEY || process.env.PAYSTACK_SECRET_KEY || null;
 
-  return { tenantId, secretKey: envSecret };
+  return {
+    secretKey: envSecret?.trim() || null,
+    isTenantScoped: false,
+  };
 }
 
 function verifyPaystackSignature(
@@ -87,6 +124,17 @@ function verifyPaystackSignature(
 
   if (providedBuf.length !== expectedBuf.length) return false;
   return crypto.timingSafeEqual(providedBuf, expectedBuf);
+}
+
+function extractCustomerName(customerObj: Record<string, unknown> | null): string | null {
+  if (!customerObj) return null;
+  const first = typeof customerObj.first_name === 'string' ? customerObj.first_name.trim() : '';
+  const last = typeof customerObj.last_name === 'string' ? customerObj.last_name.trim() : '';
+  const full = `${first} ${last}`.trim();
+  if (full) return full;
+  return typeof customerObj.name === 'string' && customerObj.name.trim()
+    ? customerObj.name.trim()
+    : null;
 }
 
 function mapPaystackFailureToNormalizedEvent(
@@ -113,10 +161,9 @@ function mapPaystackFailureToNormalizedEvent(
     return null;
   }
 
-  // Paystack amounts are already in minor units (e.g., ZAR 1,299.00 -> 129900 kobo/cents)
-  const rawAmount = dataObj.amount ?? 0;
-  const amountMinor = Math.round(Number(rawAmount) || 0);
-  const currency = String(dataObj.currency ?? 'ZAR').toUpperCase();
+  // Paystack amounts are already in minor units (e.g., ZAR 1,299.00 -> 129900 cents)
+  const amountMinor = Math.max(0, Math.round(Number(dataObj.amount ?? 0) || 0));
+  const currency = String(dataObj.currency ?? 'ZAR').trim().toUpperCase() || 'ZAR';
 
   const reference = String(
     dataObj.reference ?? dataObj.id ?? `paystack_${Date.now()}`
@@ -131,11 +178,14 @@ function mapPaystackFailureToNormalizedEvent(
       : null;
 
   const customerEmail =
-    typeof customerObj?.email === 'string' ? customerObj.email : null;
+    typeof customerObj?.email === 'string' && customerObj.email.trim()
+      ? customerObj.email.trim()
+      : null;
+  const customerName = extractCustomerName(customerObj);
   const customerExternalId =
-    customerObj?.customer_code !== undefined
+    customerObj?.customer_code !== undefined && customerObj?.customer_code !== null
       ? String(customerObj.customer_code)
-      : customerObj?.id !== undefined
+      : customerObj?.id !== undefined && customerObj?.id !== null
         ? String(customerObj.id)
         : null;
 
@@ -169,6 +219,7 @@ function mapPaystackFailureToNormalizedEvent(
     externalEventId,
     externalReference: reference,
     customerEmail,
+    customerName,
     customerExternalId,
     amountMinor,
     currency,
@@ -177,7 +228,7 @@ function mapPaystackFailureToNormalizedEvent(
     normalizedReason,
     occurredAt,
     rawPayload: payload,
-  };
+  } as NormalizedPaymentFailureEvent;
 }
 
 export async function POST(req: Request) {
@@ -197,10 +248,8 @@ export async function POST(req: Request) {
       : {};
 
   const mode = resolveMode(payload, dataObj);
-  const url = new URL(req.url);
-  const queryTenantId = url.searchParams.get('tenantId')?.trim() || null;
-
-  const { tenantId, secretKey } = await resolvePaystackSecret(queryTenantId, mode);
+  const tenantId = resolveTenantId(req, payload, dataObj);
+  const { secretKey } = await resolvePaystackSecret(tenantId, mode);
 
   if (!secretKey) {
     return NextResponse.json(
@@ -216,7 +265,7 @@ export async function POST(req: Request) {
 
   if (!tenantId) {
     return NextResponse.json(
-      { error: 'Missing tenantId query parameter' },
+      { error: 'Missing tenantId query parameter or metadata.tenant_id' },
       { status: 400 }
     );
   }

@@ -3,6 +3,7 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { normalizeFailureReason } from '@/lib/dunning/failure-reasons';
 import { ingestPaymentFailure } from '@/lib/dunning/ingest-failure';
+import type { Database } from '@/types/database.types';
 import type {
   GatewayMode,
   NormalizedPaymentFailureEvent,
@@ -13,6 +14,16 @@ export const runtime = 'nodejs';
 interface StripeSignatureHeader {
   timestamp: string;
   v1Signatures: string[];
+}
+
+function getServiceRoleClient() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!url || !serviceKey) return null;
+
+  return createClient<Database>(url, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
 }
 
 function parseStripeSignature(header: string | null): StripeSignatureHeader | null {
@@ -69,39 +80,64 @@ function verifyStripeSignature(
   });
 }
 
+function resolveTenantId(
+  req: Request,
+  stripeEvent: Record<string, unknown>,
+  dataObj: Record<string, unknown>
+): string | null {
+  const url = new URL(req.url);
+  const fromQuery = url.searchParams.get('tenantId')?.trim();
+  if (fromQuery) return fromQuery;
+
+  const metadataObj =
+    typeof dataObj.metadata === 'object' && dataObj.metadata !== null
+      ? (dataObj.metadata as Record<string, unknown>)
+      : typeof stripeEvent.metadata === 'object' && stripeEvent.metadata !== null
+        ? (stripeEvent.metadata as Record<string, unknown>)
+        : null;
+
+  const fromMeta =
+    typeof metadataObj?.tenant_id === 'string'
+      ? metadataObj.tenant_id.trim()
+      : typeof metadataObj?.tenantId === 'string'
+        ? metadataObj.tenantId.trim()
+        : '';
+
+  return fromMeta || null;
+}
+
 async function resolveStripeSecret(
   tenantId: string | null,
   mode: GatewayMode
-): Promise<{ tenantId: string | null; webhookSecret: string | null }> {
-  // 1. Try per-tenant saved connection in tenant_gateway_connections
-  if (tenantId && process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.SUPABASE_SERVICE_ROLE_KEY) {
-    const supabase = createClient(
-      process.env.NEXT_PUBLIC_SUPABASE_URL,
-      process.env.SUPABASE_SERVICE_ROLE_KEY,
-      { auth: { persistSession: false, autoRefreshToken: false } }
-    );
+): Promise<{ webhookSecret: string | null }> {
+  const supabase = getServiceRoleClient();
 
+  if (tenantId && supabase) {
     const { data: conn } = await supabase
       .from('tenant_gateway_connections')
-      .select('webhook_secret, secret_key')
+      .select('webhook_secret, secret_key, status')
       .eq('tenant_id', tenantId)
       .eq('provider', 'stripe')
       .eq('mode', mode)
       .maybeSingle();
 
-    const secretFromDb = conn?.webhook_secret || conn?.secret_key || null;
+    if (conn?.status === 'disabled') {
+      return { webhookSecret: null };
+    }
+
+    const secretFromDb =
+      conn?.webhook_secret?.trim() || conn?.secret_key?.trim() || null;
     if (secretFromDb) {
-      return { tenantId, webhookSecret: secretFromDb };
+      return { webhookSecret: secretFromDb };
     }
   }
 
-  // 2. Fallback to environment variable by mode
   const envSecret =
     mode === 'live'
       ? process.env.STRIPE_LIVE_WEBHOOK_SECRET || process.env.STRIPE_WEBHOOK_SECRET || null
       : process.env.STRIPE_TEST_WEBHOOK_SECRET || process.env.STRIPE_WEBHOOK_SECRET || null;
 
-  return { tenantId, webhookSecret: envSecret };
+  return { webhookSecret: envSecret?.trim() || null };
 }
 
 function mapStripeFailureToNormalizedEvent(
@@ -119,69 +155,129 @@ function mapStripeFailureToNormalizedEvent(
     return null;
   }
 
-  const dataObj = (stripeEvent.data as Record<string, unknown> | undefined)?.object as
-    | Record<string, unknown>
-    | undefined;
+  const eventData =
+    typeof stripeEvent.data === 'object' && stripeEvent.data !== null
+      ? (stripeEvent.data as Record<string, unknown>)
+      : null;
+  const dataObj =
+    typeof eventData?.object === 'object' && eventData.object !== null
+      ? (eventData.object as Record<string, unknown>)
+      : null;
+
   if (!dataObj) return null;
 
   const mode: GatewayMode = stripeEvent.livemode === true ? 'live' : 'test';
-  const externalEventId = String(stripeEvent.id ?? '');
+  const externalEventId = String(stripeEvent.id ?? `${eventType}:${Date.now()}`);
   const createdUnix = Number(stripeEvent.created ?? Math.floor(Date.now() / 1000));
-  const occurredAt = new Date(createdUnix * 1000).toISOString();
+  const occurredAt = Number.isFinite(createdUnix)
+    ? new Date(createdUnix * 1000).toISOString()
+    : new Date().toISOString();
 
   let amountMinor = 0;
   let currency = 'USD';
   let externalReference = String(dataObj.id ?? externalEventId);
   let customerEmail: string | null = null;
+  let customerName: string | null = null;
   let customerExternalId: string | null = null;
   let rawFailureCode: string | null = null;
   let rawFailureMessage: string | null = null;
 
   if (eventType === 'invoice.payment_failed') {
-    amountMinor = Number(dataObj.amount_due ?? dataObj.amount_remaining ?? 0);
-    currency = String(dataObj.currency ?? 'usd').toUpperCase();
-    externalReference = String(dataObj.id ?? dataObj.payment_intent ?? externalEventId);
-    customerEmail = typeof dataObj.customer_email === 'string' ? dataObj.customer_email : null;
-    customerExternalId = typeof dataObj.customer === 'string' ? dataObj.customer : null;
+    amountMinor = Math.max(
+      0,
+      Math.round(Number(dataObj.amount_due ?? dataObj.amount_remaining ?? 0) || 0)
+    );
+    currency = String(dataObj.currency ?? 'usd').trim().toUpperCase() || 'USD';
+    externalReference = String(
+      dataObj.id ?? dataObj.payment_intent ?? externalEventId
+    );
+    customerEmail =
+      typeof dataObj.customer_email === 'string' && dataObj.customer_email.trim()
+        ? dataObj.customer_email.trim()
+        : null;
+    customerName =
+      typeof dataObj.customer_name === 'string' && dataObj.customer_name.trim()
+        ? dataObj.customer_name.trim()
+        : null;
+    customerExternalId =
+      typeof dataObj.customer === 'string' ? dataObj.customer : null;
 
-    const lastError = dataObj.last_finalization_error as Record<string, unknown> | undefined;
-    rawFailureCode = typeof lastError?.code === 'string' ? lastError.code : null;
-    rawFailureMessage = typeof lastError?.message === 'string' ? lastError.message : null;
+    const lastError =
+      (typeof dataObj.last_payment_error === 'object' && dataObj.last_payment_error !== null
+        ? (dataObj.last_payment_error as Record<string, unknown>)
+        : null) ??
+      (typeof dataObj.last_finalization_error === 'object' &&
+      dataObj.last_finalization_error !== null
+        ? (dataObj.last_finalization_error as Record<string, unknown>)
+        : null);
+
+    rawFailureCode =
+      typeof lastError?.decline_code === 'string' && lastError.decline_code.trim()
+        ? lastError.decline_code.trim()
+        : typeof lastError?.code === 'string' && lastError.code.trim()
+          ? lastError.code.trim()
+          : null;
+    rawFailureMessage =
+      typeof lastError?.message === 'string' && lastError.message.trim()
+        ? lastError.message.trim()
+        : null;
   } else if (eventType === 'payment_intent.payment_failed') {
-    amountMinor = Number(dataObj.amount ?? 0);
-    currency = String(dataObj.currency ?? 'usd').toUpperCase();
+    amountMinor = Math.max(0, Math.round(Number(dataObj.amount ?? 0) || 0));
+    currency = String(dataObj.currency ?? 'usd').trim().toUpperCase() || 'USD';
     externalReference = String(dataObj.id ?? externalEventId);
-    customerExternalId = typeof dataObj.customer === 'string' ? dataObj.customer : null;
+    customerExternalId =
+      typeof dataObj.customer === 'string' ? dataObj.customer : null;
     customerEmail =
-      typeof dataObj.receipt_email === 'string' ? dataObj.receipt_email : null;
+      typeof dataObj.receipt_email === 'string' && dataObj.receipt_email.trim()
+        ? dataObj.receipt_email.trim()
+        : null;
 
-    const lastPaymentError = dataObj.last_payment_error as Record<string, unknown> | undefined;
+    const lastPaymentError =
+      typeof dataObj.last_payment_error === 'object' && dataObj.last_payment_error !== null
+        ? (dataObj.last_payment_error as Record<string, unknown>)
+        : null;
     rawFailureCode =
-      typeof lastPaymentError?.decline_code === 'string'
-        ? lastPaymentError.decline_code
-        : typeof lastPaymentError?.code === 'string'
-          ? lastPaymentError.code
+      typeof lastPaymentError?.decline_code === 'string' && lastPaymentError.decline_code.trim()
+        ? lastPaymentError.decline_code.trim()
+        : typeof lastPaymentError?.code === 'string' && lastPaymentError.code.trim()
+          ? lastPaymentError.code.trim()
           : null;
     rawFailureMessage =
-      typeof lastPaymentError?.message === 'string' ? lastPaymentError.message : null;
+      typeof lastPaymentError?.message === 'string' && lastPaymentError.message.trim()
+        ? lastPaymentError.message.trim()
+        : null;
   } else if (eventType === 'charge.failed') {
-    amountMinor = Number(dataObj.amount ?? 0);
-    currency = String(dataObj.currency ?? 'usd').toUpperCase();
-    externalReference = String(dataObj.payment_intent ?? dataObj.id ?? externalEventId);
-    customerExternalId = typeof dataObj.customer === 'string' ? dataObj.customer : null;
+    amountMinor = Math.max(0, Math.round(Number(dataObj.amount ?? 0) || 0));
+    currency = String(dataObj.currency ?? 'usd').trim().toUpperCase() || 'USD';
+    externalReference = String(
+      dataObj.payment_intent ?? dataObj.id ?? externalEventId
+    );
+    customerExternalId =
+      typeof dataObj.customer === 'string' ? dataObj.customer : null;
 
-    const billingDetails = dataObj.billing_details as Record<string, unknown> | undefined;
+    const billingDetails =
+      typeof dataObj.billing_details === 'object' && dataObj.billing_details !== null
+        ? (dataObj.billing_details as Record<string, unknown>)
+        : null;
     customerEmail =
-      typeof billingDetails?.email === 'string'
-        ? billingDetails.email
-        : typeof dataObj.receipt_email === 'string'
-          ? dataObj.receipt_email
+      typeof billingDetails?.email === 'string' && billingDetails.email.trim()
+        ? billingDetails.email.trim()
+        : typeof dataObj.receipt_email === 'string' && dataObj.receipt_email.trim()
+          ? dataObj.receipt_email.trim()
           : null;
+    customerName =
+      typeof billingDetails?.name === 'string' && billingDetails.name.trim()
+        ? billingDetails.name.trim()
+        : null;
 
     rawFailureCode =
-      typeof dataObj.failure_code === 'string' ? dataObj.failure_code : null;
+      typeof dataObj.failure_code === 'string' && dataObj.failure_code.trim()
+        ? dataObj.failure_code.trim()
+        : null;
     rawFailureMessage =
-      typeof dataObj.failure_message === 'string' ? dataObj.failure_message : null;
+      typeof dataObj.failure_message === 'string' && dataObj.failure_message.trim()
+        ? dataObj.failure_message.trim()
+        : null;
   }
 
   const normalizedReason = normalizeFailureReason(
@@ -197,6 +293,7 @@ function mapStripeFailureToNormalizedEvent(
     externalEventId,
     externalReference,
     customerEmail,
+    customerName,
     customerExternalId,
     amountMinor,
     currency,
@@ -205,7 +302,7 @@ function mapStripeFailureToNormalizedEvent(
     normalizedReason,
     occurredAt,
     rawPayload: stripeEvent,
-  };
+  } as NormalizedPaymentFailureEvent;
 }
 
 export async function POST(req: Request) {
@@ -219,11 +316,18 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
   }
 
-  const mode: GatewayMode = stripeEvent.livemode === true ? 'live' : 'test';
-  const url = new URL(req.url);
-  const queryTenantId = url.searchParams.get('tenantId')?.trim() || null;
+  const eventData =
+    typeof stripeEvent.data === 'object' && stripeEvent.data !== null
+      ? (stripeEvent.data as Record<string, unknown>)
+      : {};
+  const dataObj =
+    typeof eventData.object === 'object' && eventData.object !== null
+      ? (eventData.object as Record<string, unknown>)
+      : {};
 
-  const { tenantId, webhookSecret } = await resolveStripeSecret(queryTenantId, mode);
+  const mode: GatewayMode = stripeEvent.livemode === true ? 'live' : 'test';
+  const tenantId = resolveTenantId(req, stripeEvent, dataObj);
+  const { webhookSecret } = await resolveStripeSecret(tenantId, mode);
 
   if (!webhookSecret) {
     return NextResponse.json(
@@ -239,7 +343,7 @@ export async function POST(req: Request) {
 
   if (!tenantId) {
     return NextResponse.json(
-      { error: 'Missing tenantId query parameter' },
+      { error: 'Missing tenantId query parameter or metadata.tenant_id' },
       { status: 400 }
     );
   }
@@ -247,7 +351,6 @@ export async function POST(req: Request) {
   const normalizedEvent = mapStripeFailureToNormalizedEvent(stripeEvent, tenantId);
 
   if (!normalizedEvent) {
-    // Acknowledge non-failure Stripe events so Stripe does not retry them unnecessarily
     return NextResponse.json({ received: true, ignored: true });
   }
 
