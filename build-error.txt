@@ -1,0 +1,27 @@
+
+> dunning-engine@0.1.0 build
+> next build
+
+  Γû▓ Next.js 14.2.35
+  - Environments: .env.local
+
+   Creating an optimized production build ...
+ Γ£ô Compiled successfully
+   Linting and checking validity of types ...
+Failed to compile.
+
+./src/app/dashboard/page.tsx:227:17
+Type error: No overload matches this call.
+  Overload 1 of 2, '(relation: "tenants" | "failed_invoices" | "recovery_logs"): PostgrestQueryBuilder<{ PostgrestVersion: "12"; }, { Tables: { tenants: { Row: { id: string; user_id: string; business_name: string; support_email: string; ... 6 more ...; updated_at: string; }; Insert: { ...; }; Update: { ...; }; Relationships: []; }; failed_invoices: { ...; }; recovery_logs: { ...; }; }; Views: {}; Functions: { ...; }; Enums: { ...; }; }, { ...; } | ... 1 more ... | { ...; }, "tenants" | ... 1 more ... | "recovery_logs", [] | ... 1 more ... | [...]>', gave the following error.
+    Argument of type '"tenant_members"' is not assignable to parameter of type '"tenants" | "failed_invoices" | "recovery_logs"'.
+  Overload 2 of 2, '(relation: never): PostgrestQueryBuilder<{ PostgrestVersion: "12"; }, { Tables: { tenants: { Row: { id: string; user_id: string; business_name: string; support_email: string; currency: string; paystack_public_key: string; ... 4 more ...; updated_at: string; }; Insert: { ...; }; Update: { ...; }; Relationships: []; }; failed_invoices: { ...; }; recovery_logs: { ...; }; }; Views: {}; Functions: { ...; }; Enums: { ...; }; }, never, never, never>', gave the following error.
+    Argument of type '"tenant_members"' is not assignable to parameter of type 'never'.
+
+  225 |       if (!resolvedTenant) {
+  226 |         const { data: membership } = await supabase
+> 227 |           .from('tenant_members')
+      |                 ^
+  228 |           .select('tenant_id')
+  229 |           .eq('user_id', userId)
+  230 |           .limit(1)
+Next.js build worker exited with code: 1 and signal: null

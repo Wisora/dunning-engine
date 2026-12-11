@@ -16,16 +16,23 @@ export type RecoveryEventType =
   | 'payment_recovered'
   | 'recovery_abandoned';
 
+export type GatewayProvider = 'paystack' | 'stripe' | 'payoneer';
+export type GatewayMode = 'test' | 'live';
+export type TenantMemberRole = 'owner' | 'admin' | 'member';
+
 export interface Database {
   public: {
     Tables: {
       tenants: {
         Row: {
           id: string;
-          user_id: string;
-          business_name: string;
-          support_email: string;
-          currency: string;
+          user_id: string | null;
+          name: string;
+          business_name: string | null;
+          support_email: string | null;
+          default_currency: string;
+          currency: string | null;
+          payout_email: string | null;
           paystack_public_key: string | null;
           paystack_secret_key: string | null;
           resend_api_key: string | null;
@@ -35,10 +42,13 @@ export interface Database {
         };
         Insert: {
           id?: string;
-          user_id: string;
-          business_name: string;
-          support_email: string;
-          currency?: string;
+          user_id?: string | null;
+          name?: string;
+          business_name?: string | null;
+          support_email?: string | null;
+          default_currency?: string;
+          currency?: string | null;
+          payout_email?: string | null;
           paystack_public_key?: string | null;
           paystack_secret_key?: string | null;
           resend_api_key?: string | null;
@@ -48,10 +58,13 @@ export interface Database {
         };
         Update: {
           id?: string;
-          user_id?: string;
-          business_name?: string;
-          support_email?: string;
-          currency?: string;
+          user_id?: string | null;
+          name?: string;
+          business_name?: string | null;
+          support_email?: string | null;
+          default_currency?: string;
+          currency?: string | null;
+          payout_email?: string | null;
           paystack_public_key?: string | null;
           paystack_secret_key?: string | null;
           resend_api_key?: string | null;
@@ -60,6 +73,209 @@ export interface Database {
           updated_at?: string;
         };
         Relationships: [];
+      };
+      tenant_members: {
+        Row: {
+          id: string;
+          tenant_id: string;
+          user_id: string;
+          role: TenantMemberRole | string;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          tenant_id: string;
+          user_id: string;
+          role?: TenantMemberRole | string;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          tenant_id?: string;
+          user_id?: string;
+          role?: TenantMemberRole | string;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: 'tenant_members_tenant_id_fkey';
+            columns: ['tenant_id'];
+            isOneToOne: false;
+            referencedRelation: 'tenants';
+            referencedColumns: ['id'];
+          }
+        ];
+      };
+      tenant_gateway_connections: {
+        Row: {
+          id: string;
+          tenant_id: string;
+          provider: GatewayProvider;
+          mode: GatewayMode;
+          public_key: string | null;
+          secret_key: string | null;
+          webhook_secret: string | null;
+          status: string | null;
+          config: Json;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          tenant_id: string;
+          provider: GatewayProvider;
+          mode?: GatewayMode;
+          public_key?: string | null;
+          secret_key?: string | null;
+          webhook_secret?: string | null;
+          status?: string | null;
+          config?: Json;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: {
+          id?: string;
+          tenant_id?: string;
+          provider?: GatewayProvider;
+          mode?: GatewayMode;
+          public_key?: string | null;
+          secret_key?: string | null;
+          webhook_secret?: string | null;
+          status?: string | null;
+          config?: Json;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: 'tenant_gateway_connections_tenant_id_fkey';
+            columns: ['tenant_id'];
+            isOneToOne: false;
+            referencedRelation: 'tenants';
+            referencedColumns: ['id'];
+          }
+        ];
+      };
+      webhook_events: {
+        Row: {
+          id: string;
+          tenant_id: string;
+          provider: GatewayProvider | string;
+          mode: GatewayMode | string;
+          external_event_id: string;
+          payload: Json;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          tenant_id: string;
+          provider: GatewayProvider | string;
+          mode?: GatewayMode | string;
+          external_event_id: string;
+          payload?: Json;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          tenant_id?: string;
+          provider?: GatewayProvider | string;
+          mode?: GatewayMode | string;
+          external_event_id?: string;
+          payload?: Json;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: 'webhook_events_tenant_id_fkey';
+            columns: ['tenant_id'];
+            isOneToOne: false;
+            referencedRelation: 'tenants';
+            referencedColumns: ['id'];
+          }
+        ];
+      };
+      dunning_cases: {
+        Row: {
+          id: string;
+          tenant_id: string;
+          provider: GatewayProvider | string;
+          mode: GatewayMode | string;
+          external_invoice_id: string | null;
+          external_customer_id: string | null;
+          external_subscription_id: string | null;
+          customer_email: string | null;
+          customer_name: string | null;
+          amount_minor: number;
+          recovered_amount_minor: number;
+          currency: string;
+          status: RecoveryStatus | string;
+          failure_code: string | null;
+          failure_reason: string | null;
+          attempt_count: number;
+          next_retry_at: string | null;
+          grace_expires_at: string | null;
+          last_event_id: string | null;
+          recovered_at: string | null;
+          created_at: string;
+          updated_at: string;
+        };
+        Insert: {
+          id?: string;
+          tenant_id: string;
+          provider: GatewayProvider | string;
+          mode?: GatewayMode | string;
+          external_invoice_id?: string | null;
+          external_customer_id?: string | null;
+          external_subscription_id?: string | null;
+          customer_email?: string | null;
+          customer_name?: string | null;
+          amount_minor: number;
+          recovered_amount_minor?: number;
+          currency: string;
+          status?: RecoveryStatus | string;
+          failure_code?: string | null;
+          failure_reason?: string | null;
+          attempt_count?: number;
+          next_retry_at?: string | null;
+          grace_expires_at?: string | null;
+          last_event_id?: string | null;
+          recovered_at?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Update: {
+          id?: string;
+          tenant_id?: string;
+          provider?: GatewayProvider | string;
+          mode?: GatewayMode | string;
+          external_invoice_id?: string | null;
+          external_customer_id?: string | null;
+          external_subscription_id?: string | null;
+          customer_email?: string | null;
+          customer_name?: string | null;
+          amount_minor?: number;
+          recovered_amount_minor?: number;
+          currency?: string;
+          status?: RecoveryStatus | string;
+          failure_code?: string | null;
+          failure_reason?: string | null;
+          attempt_count?: number;
+          next_retry_at?: string | null;
+          grace_expires_at?: string | null;
+          last_event_id?: string | null;
+          recovered_at?: string | null;
+          created_at?: string;
+          updated_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: 'dunning_cases_tenant_id_fkey';
+            columns: ['tenant_id'];
+            isOneToOne: false;
+            referencedRelation: 'tenants';
+            referencedColumns: ['id'];
+          }
+        ];
       };
       failed_invoices: {
         Row: {

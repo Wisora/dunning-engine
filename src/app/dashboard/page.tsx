@@ -4,18 +4,47 @@ import React, { useEffect, useState, useMemo, useCallback } from 'react';
 import { createClient, Session } from '@supabase/supabase-js';
 import { Database } from '@/types/database.types';
 import { SiteFooter } from '@/components/SiteFooter';
+import GatewaySettingsPanel, {
+  type GatewayConnectionFormState,
+} from '@/app/api/settings/GatewaySettingsPanel';
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
-// Browser-safe client using public credentials
 const supabase = createClient<Database>(
   supabaseUrl || 'https://placeholder.supabase.co',
   supabaseAnonKey || 'placeholder-anon-key'
 );
 
-type Tenant = Database['public']['Tables']['tenants']['Row'];
-type FailedInvoice = Database['public']['Tables']['failed_invoices']['Row'];
+interface WorkspaceTenant {
+  id: string;
+  name: string;
+  default_currency: string;
+  payout_email?: string | null;
+}
+
+interface DunningCaseRow {
+  id: string;
+  tenant_id: string;
+  provider: string;
+  mode: string;
+  external_invoice_id: string | null;
+  external_customer_id: string | null;
+  customer_email: string | null;
+  customer_name: string | null;
+  amount_minor: number;
+  recovered_amount_minor: number | null;
+  currency: string;
+  status: string;
+  failure_code: string | null;
+  failure_reason: string | null;
+  attempt_count: number;
+  next_retry_at: string | null;
+  created_at: string;
+  updated_at: string;
+  recovery_token?: string | null;
+}
+
 type BillingInterval = 'monthly' | 'annual';
 type InvoiceFilter = 'all' | 'pending' | 'retrying' | 'recovered' | 'failed';
 
@@ -29,6 +58,8 @@ interface Tier {
   description: string;
   highlights: string[];
 }
+
+const CURRENCIES = ['ZAR', 'USD', 'EUR', 'GBP', 'NGN', 'KES'];
 
 const TIERS: Tier[] = [
   {
@@ -92,31 +123,29 @@ export default function FounderDashboard() {
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
   // --- Dashboard State ---
-  const [tenant, setTenant] = useState<Tenant | null>(null);
-  const [invoices, setInvoices] = useState<FailedInvoice[]>([]);
+  const [tenant, setTenant] = useState<WorkspaceTenant | null>(null);
+  const [gatewayConnections, setGatewayConnections] = useState<
+    Record<string, GatewayConnectionFormState>
+  >({});
+  const [cases, setCases] = useState<DunningCaseRow[]>([]);
   const [dataLoading, setDataLoading] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'overview' | 'settings' | 'pricing'>('overview');
   const [billingInterval, setBillingInterval] = useState<BillingInterval>('monthly');
   const [invoiceSearch, setInvoiceSearch] = useState<string>('');
   const [invoiceFilter, setInvoiceFilter] = useState<InvoiceFilter>('all');
-  const [copiedToken, setCopiedToken] = useState<string | null>(null);
-  const [copiedWebhook, setCopiedWebhook] = useState<boolean>(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [checkoutSuccessBanner, setCheckoutSuccessBanner] = useState<boolean>(false);
   const [subscribingKey, setSubscribingKey] = useState<string | null>(null);
 
-  // --- Settings Form State ---
-  const [settingsForm, setSettingsForm] = useState({
-    business_name: '',
-    support_email: '',
-    currency: 'ZAR',
-    paystack_public_key: '',
-    paystack_secret_key: '',
-    resend_api_key: '',
-    payoneer_email: '',
+  // --- Workspace Profile Form State ---
+  const [workspaceForm, setWorkspaceForm] = useState({
+    businessName: '',
+    defaultCurrency: 'ZAR',
+    payoutEmail: '',
   });
-  const [savingSettings, setSavingSettings] = useState<boolean>(false);
-  const [settingsNotification, setSettingsNotification] = useState<{
+  const [savingWorkspace, setSavingWorkspace] = useState<boolean>(false);
+  const [workspaceNotification, setWorkspaceNotification] = useState<{
     type: 'success' | 'error';
     text: string;
   } | null>(null);
@@ -163,38 +192,121 @@ export default function FounderDashboard() {
     return () => subscription.unsubscribe();
   }, [isSupabaseConfigured]);
 
-  // 2. Fetch Tenant Profile & Invoices
-  const fetchTenantData = useCallback(async (userId: string) => {
+  // 2. Fetch Workspace Settings (/api/settings) & Dunning Cases
+  const fetchWorkspaceData = useCallback(async (userId: string) => {
     setDataLoading(true);
     try {
-      const { data: tenantData, error: tenantErr } = await supabase
-        .from('tenants')
-        .select('*')
-        .eq('user_id', userId)
-        .maybeSingle();
+      let resolvedTenant: WorkspaceTenant | null = null;
 
-      if (tenantErr) throw tenantErr;
+      // Load tenant & multi-gateway connections via server route
+      const settingsRes = await fetch('/api/settings', {
+        method: 'GET',
+        cache: 'no-store',
+      });
 
-      if (tenantData) {
-        setTenant(tenantData);
-        setSettingsForm({
-          business_name: tenantData.business_name || '',
-          support_email: tenantData.support_email || '',
-          currency: tenantData.currency || 'ZAR',
-          paystack_public_key: tenantData.paystack_public_key || '',
-          paystack_secret_key: tenantData.paystack_secret_key || '',
-          resend_api_key: tenantData.resend_api_key || '',
-          payoneer_email: tenantData.payoneer_email || '',
-        });
+      if (settingsRes.ok) {
+        const settingsJson = (await settingsRes.json()) as {
+          tenant?: WorkspaceTenant;
+          connections?: Record<string, GatewayConnectionFormState>;
+        };
+        if (settingsJson.tenant) {
+          resolvedTenant = settingsJson.tenant;
+          setTenant(settingsJson.tenant);
+          setGatewayConnections(settingsJson.connections ?? {});
+          setWorkspaceForm({
+            businessName: settingsJson.tenant.name || '',
+            defaultCurrency: (settingsJson.tenant.default_currency || 'ZAR').toUpperCase(),
+            payoutEmail: settingsJson.tenant.payout_email || '',
+          });
+        }
+      }
 
-        const { data: invoiceData, error: invoiceErr } = await supabase
-          .from('failed_invoices')
+      // Fallback lookup via tenant_members -> tenants if /api/settings did not return a tenant
+      if (!resolvedTenant) {
+        const { data: membership } = await supabase
+          .from('tenant_members')
+          .select('tenant_id')
+          .eq('user_id', userId)
+          .limit(1)
+          .maybeSingle();
+
+        const tenantLookupId = membership?.tenant_id ?? null;
+
+        const { data: tenantRow } = tenantLookupId
+          ? await supabase
+              .from('tenants')
+              .select('*')
+              .eq('id', tenantLookupId)
+              .maybeSingle()
+          : await supabase
+              .from('tenants')
+              .select('*')
+              .eq('user_id', userId)
+              .maybeSingle();
+
+        if (tenantRow) {
+          resolvedTenant = {
+            id: tenantRow.id,
+            name: tenantRow.name || tenantRow.business_name || 'Workspace',
+            default_currency: (
+              tenantRow.default_currency ||
+              tenantRow.currency ||
+              'ZAR'
+            ).toUpperCase(),
+            payout_email: tenantRow.payout_email ?? tenantRow.payoneer_email ?? null,
+          };
+          setTenant(resolvedTenant);
+          setWorkspaceForm({
+            businessName: resolvedTenant.name,
+            defaultCurrency: resolvedTenant.default_currency,
+            payoutEmail: resolvedTenant.payout_email || '',
+          });
+        }
+      }
+
+      if (resolvedTenant?.id) {
+        const { data: caseRows, error: casesErr } = await supabase
+          .from('dunning_cases')
           .select('*')
-          .eq('tenant_id', tenantData.id)
+          .eq('tenant_id', resolvedTenant.id)
           .order('created_at', { ascending: false });
 
-        if (invoiceErr) throw invoiceErr;
-        setInvoices(invoiceData || []);
+        if (!casesErr && caseRows) {
+          setCases(caseRows as DunningCaseRow[]);
+        } else {
+          const { data: legacyInvoices, error: legacyErr } = await supabase
+            .from('failed_invoices')
+            .select('*')
+            .eq('tenant_id', resolvedTenant.id)
+            .order('created_at', { ascending: false });
+
+          if (legacyErr) throw legacyErr;
+
+          const mappedCases: DunningCaseRow[] = (legacyInvoices || []).map((inv) => ({
+            id: inv.id,
+            tenant_id: inv.tenant_id,
+            provider: 'paystack',
+            mode: 'test',
+            external_invoice_id:
+              inv.paystack_invoice_code ?? inv.paystack_transaction_reference ?? inv.id,
+            external_customer_id: inv.paystack_customer_code ?? null,
+            customer_email: inv.customer_email,
+            customer_name: inv.customer_name,
+            amount_minor: Math.round(Number(inv.amount || 0) * 100),
+            recovered_amount_minor:
+              inv.status === 'recovered' ? Math.round(Number(inv.amount || 0) * 100) : 0,
+            currency: inv.currency || resolvedTenant!.default_currency,
+            status: inv.status,
+            failure_code: 'payment_failed',
+            failure_reason: null,
+            attempt_count: inv.attempt_count,
+            next_retry_at: null,
+            created_at: inv.created_at,
+            updated_at: inv.updated_at,
+            recovery_token: inv.recovery_token,
+          }));
+          setCases(mappedCases);
+        }
       }
     } catch (err: unknown) {
       console.error('Error fetching dashboard data:', err);
@@ -205,51 +317,43 @@ export default function FounderDashboard() {
 
   useEffect(() => {
     if (session?.user?.id) {
-      fetchTenantData(session.user.id);
+      fetchWorkspaceData(session.user.id);
     }
-  }, [session, fetchTenantData]);
+  }, [session, fetchWorkspaceData]);
 
-  // 3. Computed KPI Metrics & Filtered Invoices
+  // 3. Computed KPI Metrics & Filtered Cases
   const metrics = useMemo(() => {
-    const recovered = invoices
-      .filter((inv) => inv.status === 'recovered')
-      .reduce((sum, inv) => sum + Number(inv.amount || 0), 0);
+    const recovered = cases
+      .filter((c) => c.status === 'recovered')
+      .reduce((sum, c) => sum + Number(c.recovered_amount_minor || c.amount_minor || 0) / 100, 0);
 
-    const pendingAtRisk = invoices
-      .filter((inv) => inv.status === 'pending' || inv.status === 'retrying')
-      .reduce((sum, inv) => sum + Number(inv.amount || 0), 0);
+    const pendingAtRisk = cases
+      .filter((c) => c.status === 'pending' || c.status === 'retrying')
+      .reduce((sum, c) => sum + Number(c.amount_minor || 0) / 100, 0);
 
-    const totalCount = invoices.length;
-    const recoveredCount = invoices.filter((inv) => inv.status === 'recovered').length;
+    const totalCount = cases.length;
+    const recoveredCount = cases.filter((c) => c.status === 'recovered').length;
     const recoveryRate = totalCount > 0 ? ((recoveredCount / totalCount) * 100).toFixed(1) : '0';
 
     return { recovered, pendingAtRisk, totalCount, recoveredCount, recoveryRate };
-  }, [invoices]);
+  }, [cases]);
 
-  const filteredInvoices = useMemo(() => {
+  const filteredCases = useMemo(() => {
     const query = invoiceSearch.trim().toLowerCase();
-    return invoices.filter((inv) => {
-      const matchesStatus = invoiceFilter === 'all' || inv.status === invoiceFilter;
+    return cases.filter((c) => {
+      const matchesStatus = invoiceFilter === 'all' || c.status === invoiceFilter;
       const matchesQuery =
         !query ||
-        inv.customer_email.toLowerCase().includes(query) ||
-        (inv.customer_name || '').toLowerCase().includes(query);
+        (c.customer_email || '').toLowerCase().includes(query) ||
+        (c.customer_name || '').toLowerCase().includes(query) ||
+        (c.external_invoice_id || '').toLowerCase().includes(query) ||
+        (c.provider || '').toLowerCase().includes(query);
       return matchesStatus && matchesQuery;
     });
-  }, [invoices, invoiceFilter, invoiceSearch]);
-
-  const webhookEndpointUrl = useMemo(() => {
-    const base =
-      typeof window !== 'undefined'
-        ? window.location.origin
-        : 'https://dunningengine.wisorainnovations.com';
-    return tenant?.id
-      ? `${base}/api/webhooks/paystack?tenantId=${tenant.id}`
-      : `${base}/api/webhooks/paystack`;
-  }, [tenant?.id]);
+  }, [cases, invoiceFilter, invoiceSearch]);
 
   const formatCurrency = useCallback(
-    (val: number, cur: string = tenant?.currency || 'ZAR') => {
+    (val: number, cur: string = tenant?.default_currency || 'ZAR') => {
       const normalized = (cur || 'ZAR').trim().toUpperCase();
       const safeCode = /^[A-Z]{3}$/.test(normalized) ? normalized : 'ZAR';
       try {
@@ -261,7 +365,7 @@ export default function FounderDashboard() {
         return `${safeCode} ${val.toFixed(2)}`;
       }
     },
-    [tenant?.currency]
+    [tenant?.default_currency]
   );
 
   // 4. Auth Handlers
@@ -320,60 +424,48 @@ export default function FounderDashboard() {
   const handleLogout = async () => {
     await supabase.auth.signOut();
     setTenant(null);
-    setInvoices([]);
+    setGatewayConnections({});
+    setCases([]);
     setPasswordInput('');
   };
 
-  // 5. Settings Save Handler
-  const handleSaveSettings = async (e: React.FormEvent) => {
+  // 5. Workspace Profile Save Handler (via /api/settings)
+  const handleSaveWorkspaceProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!session?.user?.id) return;
-    setSavingSettings(true);
-    setSettingsNotification(null);
-
-    const payload = {
-      business_name: settingsForm.business_name.trim(),
-      support_email: settingsForm.support_email.trim(),
-      currency: (settingsForm.currency || 'ZAR').trim().toUpperCase(),
-      paystack_public_key: settingsForm.paystack_public_key.trim() || null,
-      paystack_secret_key: settingsForm.paystack_secret_key.trim() || null,
-      resend_api_key: settingsForm.resend_api_key.trim() || null,
-      payoneer_email: settingsForm.payoneer_email.trim() || null,
-    };
+    setSavingWorkspace(true);
+    setWorkspaceNotification(null);
 
     try {
-      if (tenant) {
-        const { error } = await supabase
-          .from('tenants')
-          .update(payload)
-          .eq('id', tenant.id);
+      const res = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          businessName: workspaceForm.businessName.trim(),
+          defaultCurrency: (workspaceForm.defaultCurrency || 'ZAR').trim().toUpperCase(),
+          payoneerEmail: workspaceForm.payoutEmail.trim(),
+        }),
+      });
 
-        if (error) throw error;
-        setSettingsNotification({ type: 'success', text: 'Settings successfully saved.' });
-      } else {
-        const { data, error } = await supabase
-          .from('tenants')
-          .insert({
-            user_id: session.user.id,
-            ...payload,
-          })
-          .select()
-          .single();
-
-        if (error) throw error;
-        setTenant(data);
-        setSettingsNotification({ type: 'success', text: 'Workspace created successfully.' });
+      const data = (await res.json().catch(() => null)) as { error?: string } | null;
+      if (!res.ok) {
+        throw new Error(data?.error || 'Error saving workspace profile.');
       }
-      await fetchTenantData(session.user.id);
+
+      setWorkspaceNotification({
+        type: 'success',
+        text: 'Workspace profile saved.',
+      });
+      await fetchWorkspaceData(session.user.id);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Error saving settings';
-      setSettingsNotification({ type: 'error', text: msg });
+      const msg = err instanceof Error ? err.message : 'Error saving workspace profile.';
+      setWorkspaceNotification({ type: 'error', text: msg });
     } finally {
-      setSavingSettings(false);
+      setSavingWorkspace(false);
     }
   };
 
-  // 6. Paystack Subscription Checkout via Server Route (ZAR & USD, Monthly & Annual)
+  // 6. Paystack Subscription Checkout via Server Route
   const handlePaystackCheckout = async (tier: Tier, currency: 'ZAR' | 'USD') => {
     if (!session?.access_token) {
       setAuthError('Please sign in again before starting a subscription.');
@@ -417,8 +509,8 @@ export default function FounderDashboard() {
   };
 
   const handlePayoneerCheckout = (tier: Tier) => {
-    if (!settingsForm.payoneer_email.trim()) {
-      setActionMessage('Configure your Payoneer Account Email in Settings first.');
+    if (!workspaceForm.payoutEmail.trim()) {
+      setActionMessage('Configure your Payout / Payoneer Email in Settings first.');
       setActiveTab('settings');
       return;
     }
@@ -427,29 +519,20 @@ export default function FounderDashboard() {
     const periodLabel = billingInterval === 'annual' ? 'yr' : 'mo';
 
     setActionMessage(
-      `To pay $${usdPrice.toLocaleString()} USD/${periodLabel} for ${tier.name} (${billingInterval}) via Payoneer, send your transfer to ${settingsForm.payoneer_email.trim()}.`
+      `To pay $${usdPrice.toLocaleString()} USD/${periodLabel} for ${tier.name} (${billingInterval}) via Payoneer, send your transfer to ${workspaceForm.payoutEmail.trim()}.`
     );
   };
 
-  const copyRecoveryLink = async (token: string) => {
+  const copyRecoveryLink = async (dunningCase: DunningCaseRow) => {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const url = `${origin}/recover/${token}`;
+    const tokenOrId = dunningCase.recovery_token || dunningCase.id;
+    const url = `${origin}/recover/${tokenOrId}`;
     try {
       await navigator.clipboard.writeText(url);
-      setCopiedToken(token);
-      setTimeout(() => setCopiedToken(null), 2000);
+      setCopiedId(dunningCase.id);
+      setTimeout(() => setCopiedId(null), 2000);
     } catch {
       setActionMessage(`Recovery URL: ${url}`);
-    }
-  };
-
-  const copyWebhookUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(webhookEndpointUrl);
-      setCopiedWebhook(true);
-      setTimeout(() => setCopiedWebhook(false), 2000);
-    } catch {
-      setActionMessage(`Webhook URL: ${webhookEndpointUrl}`);
     }
   };
 
@@ -570,7 +653,6 @@ export default function FounderDashboard() {
                 </div>
               </div>
 
-              {/* Remember Me Checkbox */}
               <div className="flex items-center justify-between pt-1">
                 <label className="flex items-center space-x-2 cursor-pointer">
                   <input
@@ -597,7 +679,6 @@ export default function FounderDashboard() {
                 </p>
               )}
 
-              {/* Action Buttons Stack */}
               <div className="flex flex-col gap-3 pt-2">
                 <button
                   type="submit"
@@ -649,7 +730,7 @@ export default function FounderDashboard() {
             </div>
             <div className="truncate">
               <div className="font-semibold text-sm tracking-tight text-neutral-100 truncate">
-                {tenant?.business_name || 'DunningEngine'}
+                {tenant?.name || 'DunningEngine'}
               </div>
               <span className="text-[11px] text-neutral-500 font-mono">
                 {tenant?.id ? `ID: ${tenant.id.slice(0, 8)}...` : 'Setup Pending'}
@@ -708,9 +789,7 @@ export default function FounderDashboard() {
       <main className="w-full flex-1 max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-6">
         {checkoutSuccessBanner && (
           <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200">
-            <span>
-              Payment received! Your DunningEngine subscription is now active.
-            </span>
+            <span>Payment received! Your DunningEngine subscription is now active.</span>
             <button
               type="button"
               onClick={() => setCheckoutSuccessBanner(false)}
@@ -743,7 +822,7 @@ export default function FounderDashboard() {
                     Complete Your Workspace Setup
                   </h2>
                   <p className="text-xs text-amber-300/80 mt-0.5">
-                    Add your business name, support email, and Paystack/Resend API keys to start logging failed invoices.
+                    Configure Paystack, Stripe, or Payoneer gateway credentials in Settings to start logging failed payments.
                   </p>
                 </div>
                 <button
@@ -790,17 +869,19 @@ export default function FounderDashboard() {
                   {metrics.recoveryRate}%
                 </div>
                 <p className="text-xs text-neutral-500 mt-1">
-                  {metrics.recoveredCount} of {metrics.totalCount} failed invoices recovered
+                  {metrics.recoveredCount} of {metrics.totalCount} failed payments recovered
                 </p>
               </div>
             </div>
 
-            {/* Invoices Ledger */}
+            {/* Dunning Cases Ledger */}
             <div className="bg-neutral-900/40 border border-neutral-800 rounded-2xl overflow-hidden">
               <div className="p-5 border-b border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
-                  <h2 className="text-base font-semibold text-neutral-100">Failed Invoices Ledger</h2>
-                  <p className="text-xs text-neutral-500">Live payment recovery stream</p>
+                  <h2 className="text-base font-semibold text-neutral-100">Dunning Cases Ledger</h2>
+                  <p className="text-xs text-neutral-500">
+                    Multi-gateway payment recovery stream (Paystack, Stripe, Payoneer)
+                  </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -808,14 +889,14 @@ export default function FounderDashboard() {
                     type="text"
                     value={invoiceSearch}
                     onChange={(e) => setInvoiceSearch(e.target.value)}
-                    placeholder="Search email or name..."
+                    placeholder="Search email, invoice, gateway..."
                     className="px-3 py-1.5 bg-neutral-950 border border-neutral-800 rounded-lg text-xs text-neutral-200 placeholder:text-neutral-600 focus:outline-none focus:border-indigo-500"
                   />
 
                   <select
                     value={invoiceFilter}
                     onChange={(e) => setInvoiceFilter(e.target.value as InvoiceFilter)}
-                    aria-label="Filter invoices by status"
+                    aria-label="Filter cases by status"
                     className="px-2.5 py-1.5 bg-neutral-950 border border-neutral-800 rounded-lg text-xs text-neutral-300 focus:outline-none focus:border-indigo-500"
                   >
                     <option value="all">All Statuses</option>
@@ -828,7 +909,7 @@ export default function FounderDashboard() {
                   {session?.user && (
                     <button
                       type="button"
-                      onClick={() => fetchTenantData(session.user.id)}
+                      onClick={() => fetchWorkspaceData(session.user.id)}
                       disabled={dataLoading}
                       className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-xs text-neutral-200 transition disabled:opacity-50"
                     >
@@ -838,61 +919,73 @@ export default function FounderDashboard() {
                 </div>
               </div>
 
-              {filteredInvoices.length === 0 ? (
+              {filteredCases.length === 0 ? (
                 <div className="p-12 text-center text-neutral-500 text-sm">
-                  {invoices.length === 0
-                    ? 'No failed payments logged yet. Webhook events received from Paystack will appear here.'
-                    : 'No invoices match your current search or status filter.'}
+                  {cases.length === 0
+                    ? 'No failed payments logged yet. Webhook events received from Paystack, Stripe, or Payoneer will appear here.'
+                    : 'No dunning cases match your current search or status filter.'}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead className="bg-neutral-950/50 text-neutral-400 uppercase tracking-wider text-[11px] border-b border-neutral-800">
                       <tr>
-                        <th className="py-3.5 px-4 font-medium">Customer</th>
+                        <th className="py-3.5 px-4 font-medium">Customer / Invoice</th>
+                        <th className="py-3.5 px-4 font-medium">Gateway</th>
                         <th className="py-3.5 px-4 font-medium">Amount</th>
-                        <th className="py-3.5 px-4 font-medium">Attempts</th>
+                        <th className="py-3.5 px-4 font-medium">Reason</th>
                         <th className="py-3.5 px-4 font-medium">Status</th>
-                        <th className="py-3.5 px-4 font-medium">Last Attempt</th>
+                        <th className="py-3.5 px-4 font-medium">Logged</th>
                         <th className="py-3.5 px-4 font-medium text-right">Actions</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-neutral-800/60 text-neutral-300">
-                      {filteredInvoices.map((inv) => (
-                        <tr key={inv.id} className="hover:bg-neutral-900/50 transition">
+                      {filteredCases.map((c) => (
+                        <tr key={c.id} className="hover:bg-neutral-900/50 transition">
                           <td className="py-3.5 px-4">
                             <div className="font-medium text-neutral-200">
-                              {inv.customer_name || 'Customer'}
+                              {c.customer_name || c.customer_email || 'Customer'}
                             </div>
                             <div className="text-[11px] text-neutral-500 font-mono">
-                              {inv.customer_email}
+                              {c.customer_email || c.external_invoice_id || c.id.slice(0, 8)}
                             </div>
                           </td>
+                          <td className="py-3.5 px-4">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-neutral-800 text-neutral-200 text-[11px] font-medium capitalize">
+                              {c.provider}
+                              <span className="text-[10px] text-neutral-400">({c.mode})</span>
+                            </span>
+                          </td>
                           <td className="py-3.5 px-4 font-semibold text-neutral-100">
-                            {formatCurrency(Number(inv.amount), inv.currency)}
+                            {formatCurrency(Number(c.amount_minor || 0) / 100, c.currency)}
                           </td>
                           <td className="py-3.5 px-4">
-                            <span className="font-mono text-neutral-400">
-                              {inv.attempt_count} / 4
-                            </span>
+                            <div className="text-neutral-300 font-mono text-[11px]">
+                              {c.failure_code || 'payment_failed'}
+                            </div>
+                            {c.failure_reason && (
+                              <div className="text-[11px] text-neutral-500 truncate max-w-[200px]">
+                                {c.failure_reason}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3.5 px-4">
                             <span
                               className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-medium border ${
-                                inv.status === 'recovered'
+                                c.status === 'recovered'
                                   ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-                                  : inv.status === 'retrying'
+                                  : c.status === 'retrying'
                                   ? 'bg-blue-500/10 text-blue-400 border-blue-500/20'
-                                  : inv.status === 'pending'
+                                  : c.status === 'pending'
                                   ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
                                   : 'bg-red-500/10 text-red-400 border-red-500/20'
                               }`}
                             >
-                              {inv.status}
+                              {c.status} ({c.attempt_count})
                             </span>
                           </td>
                           <td className="py-3.5 px-4 text-neutral-400">
-                            {new Date(inv.last_attempt_at).toLocaleDateString(undefined, {
+                            {new Date(c.created_at).toLocaleDateString(undefined, {
                               month: 'short',
                               day: 'numeric',
                               hour: '2-digit',
@@ -902,10 +995,10 @@ export default function FounderDashboard() {
                           <td className="py-3.5 px-4 text-right">
                             <button
                               type="button"
-                              onClick={() => copyRecoveryLink(inv.recovery_token)}
+                              onClick={() => copyRecoveryLink(c)}
                               className="px-2.5 py-1 rounded-md bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-[11px] font-medium transition"
                             >
-                              {copiedToken === inv.recovery_token ? 'Copied!' : 'Copy Link'}
+                              {copiedId === c.id ? 'Copied!' : 'Copy Link'}
                             </button>
                           </td>
                         </tr>
@@ -929,7 +1022,6 @@ export default function FounderDashboard() {
                 </p>
               </div>
 
-              {/* Monthly / Annual Billing Toggle */}
               <div className="inline-flex items-center bg-neutral-900 border border-neutral-800 rounded-xl p-1 self-start">
                 <button
                   type="button"
@@ -1043,7 +1135,7 @@ export default function FounderDashboard() {
                           : `Subscribe $${usdAmount.toLocaleString()} (USD)`}
                       </button>
 
-                      {settingsForm.payoneer_email.trim() && (
+                      {workspaceForm.payoutEmail.trim() && (
                         <button
                           type="button"
                           onClick={() => handlePayoneerCheckout(tier)}
@@ -1060,187 +1152,128 @@ export default function FounderDashboard() {
           </div>
         ) : (
           /* ==========================================
-             SETTINGS TAB: TENANT & API KEYS
+             SETTINGS TAB: WORKSPACE + MULTI-GATEWAY PANEL
              ========================================== */
-          <div className="max-w-2xl bg-neutral-900/60 border border-neutral-800 rounded-2xl p-6 sm:p-8">
-            <div className="mb-6">
-              <h2 className="text-base font-semibold text-neutral-100">
-                Workspace &amp; Gateway Settings
-              </h2>
-              <p className="text-xs text-neutral-400">
-                Configure your local Paystack gateway, Resend emails, and Payoneer global account details.
-              </p>
-            </div>
-
-            <form onSubmit={handleSaveSettings} className="space-y-5">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="max-w-4xl space-y-8">
+            <div className="bg-neutral-900/60 border border-neutral-800 rounded-2xl p-6 sm:p-8">
+              <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <label className="block text-xs font-medium text-neutral-400 mb-1">
-                    Business Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={settingsForm.business_name}
-                    onChange={(e) =>
-                      setSettingsForm({ ...settingsForm, business_name: e.target.value })
-                    }
-                    placeholder="Acme SaaS"
-                    className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-800 rounded-xl text-sm text-neutral-100 focus:outline-none focus:border-indigo-500 transition"
-                  />
+                  <h2 className="text-base font-semibold text-neutral-100">Workspace Profile</h2>
+                  <p className="text-xs text-neutral-400">
+                    Manage your workspace name, default reporting currency, and payout email.
+                  </p>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-neutral-400 mb-1">
-                    Support Email
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={settingsForm.support_email}
-                    onChange={(e) =>
-                      setSettingsForm({ ...settingsForm, support_email: e.target.value })
-                    }
-                    placeholder="support@acme.com"
-                    className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-800 rounded-xl text-sm text-neutral-100 focus:outline-none focus:border-indigo-500 transition"
-                  />
-                </div>
+                {tenant?.id && (
+                  <span className="text-[11px] font-mono text-neutral-400 bg-neutral-950 border border-neutral-800 px-2.5 py-1 rounded-lg">
+                    Workspace ID: {tenant.id}
+                  </span>
+                )}
               </div>
 
-              <div>
-                <label className="block text-xs font-medium text-neutral-400 mb-1">
-                  Default Currency (ISO 4217)
-                </label>
-                <input
-                  type="text"
-                  maxLength={3}
-                  required
-                  value={settingsForm.currency}
-                  onChange={(e) =>
-                    setSettingsForm({ ...settingsForm, currency: e.target.value.toUpperCase() })
-                  }
-                  placeholder="ZAR"
-                  className="w-32 px-3.5 py-2.5 bg-neutral-950 border border-neutral-800 rounded-xl text-sm text-neutral-100 font-mono uppercase focus:outline-none focus:border-indigo-500 transition"
-                />
-              </div>
-
-              <div className="pt-4 border-t border-neutral-800 space-y-4">
-                <h3 className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
-                  Local Gateway (Paystack)
-                </h3>
-
-                <div>
-                  <label className="block text-xs font-medium text-neutral-400 mb-1">
-                    Paystack Webhook URL (Paste into Paystack Dashboard)
-                  </label>
-                  <div className="flex items-center gap-2">
+              <form onSubmit={handleSaveWorkspaceProfile} className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-400 mb-1">
+                      Business Name
+                    </label>
                     <input
                       type="text"
-                      readOnly
-                      value={webhookEndpointUrl}
-                      className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-800 rounded-xl text-xs text-neutral-300 font-mono focus:outline-none"
+                      required
+                      value={workspaceForm.businessName}
+                      onChange={(e) =>
+                        setWorkspaceForm({ ...workspaceForm, businessName: e.target.value })
+                      }
+                      placeholder="Northwind Test Co"
+                      className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-800 rounded-xl text-sm text-neutral-100 focus:outline-none focus:border-indigo-500 transition"
                     />
-                    <button
-                      type="button"
-                      onClick={copyWebhookUrl}
-                      className="px-3.5 py-2.5 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-xs font-medium text-neutral-200 transition shrink-0"
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-400 mb-1">
+                      Default Currency
+                    </label>
+                    <select
+                      value={workspaceForm.defaultCurrency}
+                      onChange={(e) =>
+                        setWorkspaceForm({ ...workspaceForm, defaultCurrency: e.target.value })
+                      }
+                      className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-800 rounded-xl text-sm text-neutral-100 focus:outline-none focus:border-indigo-500 transition"
                     >
-                      {copiedWebhook ? 'Copied!' : 'Copy'}
-                    </button>
+                      {CURRENCIES.map((code) => (
+                        <option key={code} value={code}>
+                          {code}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-neutral-400 mb-1">
+                      Payout / Billing Email
+                    </label>
+                    <input
+                      type="email"
+                      value={workspaceForm.payoutEmail}
+                      onChange={(e) =>
+                        setWorkspaceForm({ ...workspaceForm, payoutEmail: e.target.value })
+                      }
+                      placeholder="billing@company.com"
+                      className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-800 rounded-xl text-sm text-neutral-100 focus:outline-none focus:border-indigo-500 transition"
+                    />
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-neutral-400 mb-1">
-                    Paystack Public Key
-                  </label>
-                  <input
-                    type="text"
-                    value={settingsForm.paystack_public_key}
-                    onChange={(e) =>
-                      setSettingsForm({ ...settingsForm, paystack_public_key: e.target.value })
-                    }
-                    placeholder="pk_live_... or pk_test_..."
-                    className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-800 rounded-xl text-sm text-neutral-100 font-mono focus:outline-none focus:border-indigo-500 transition"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-neutral-400 mb-1">
-                    Paystack Secret Key
-                  </label>
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    value={settingsForm.paystack_secret_key}
-                    onChange={(e) =>
-                      setSettingsForm({ ...settingsForm, paystack_secret_key: e.target.value })
-                    }
-                    placeholder="sk_live_... or sk_test_..."
-                    className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-800 rounded-xl text-sm text-neutral-100 font-mono focus:outline-none focus:border-indigo-500 transition"
-                  />
-                </div>
-              </div>
+                {workspaceNotification && (
+                  <div
+                    className={`p-3 rounded-xl text-xs border ${
+                      workspaceNotification.type === 'success'
+                        ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
+                        : 'bg-red-500/10 border-red-500/20 text-red-300'
+                    }`}
+                  >
+                    {workspaceNotification.text}
+                  </div>
+                )}
 
-              <div className="pt-4 border-t border-neutral-800 space-y-4">
-                <h3 className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
-                  Global Payouts (Payoneer)
-                </h3>
-                <div>
-                  <label className="block text-xs font-medium text-neutral-400 mb-1">
-                    Payoneer Account Email / ID (For International Clients)
-                  </label>
-                  <input
-                    type="email"
-                    value={settingsForm.payoneer_email}
-                    onChange={(e) =>
-                      setSettingsForm({ ...settingsForm, payoneer_email: e.target.value })
-                    }
-                    placeholder="billing@yourglobaldomain.com"
-                    className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-800 rounded-xl text-sm text-neutral-100 font-mono focus:outline-none focus:border-indigo-500 transition"
-                  />
-                </div>
-              </div>
-
-              <div className="pt-4 border-t border-neutral-800 space-y-4">
-                <h3 className="text-xs font-semibold text-neutral-300 uppercase tracking-wider">
-                  Email Sequences (Resend)
-                </h3>
-                <div>
-                  <label className="block text-xs font-medium text-neutral-400 mb-1">
-                    Resend API Key
-                  </label>
-                  <input
-                    type="password"
-                    autoComplete="off"
-                    value={settingsForm.resend_api_key}
-                    onChange={(e) =>
-                      setSettingsForm({ ...settingsForm, resend_api_key: e.target.value })
-                    }
-                    placeholder="re_..."
-                    className="w-full px-3.5 py-2.5 bg-neutral-950 border border-neutral-800 rounded-xl text-sm text-neutral-100 font-mono focus:outline-none focus:border-indigo-500 transition"
-                  />
-                </div>
-              </div>
-
-              {settingsNotification && (
-                <div
-                  className={`p-3 rounded-xl text-xs border ${
-                    settingsNotification.type === 'success'
-                      ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-300'
-                      : 'bg-red-500/10 border-red-500/20 text-red-300'
-                  }`}
+                <button
+                  type="submit"
+                  disabled={savingWorkspace}
+                  className="px-5 py-2.5 bg-neutral-100 hover:bg-white text-neutral-950 font-semibold rounded-xl text-xs transition disabled:opacity-50 shadow"
                 >
-                  {settingsNotification.text}
+                  {savingWorkspace ? 'Saving...' : 'Save Workspace'}
+                </button>
+              </form>
+            </div>
+
+            <div className="bg-white text-gray-900 rounded-2xl p-6 sm:p-8 shadow-sm">
+              <div className="mb-4">
+                <h2 className="text-base font-semibold text-gray-900">
+                  Payment Gateways (Paystack, Stripe &amp; Payoneer)
+                </h2>
+                <p className="text-xs text-gray-500">
+                  Save Test or Live credentials per provider and copy each tenant-scoped webhook URL.
+                </p>
+              </div>
+
+              {tenant?.id ? (
+                <GatewaySettingsPanel
+                  key={JSON.stringify(Object.keys(gatewayConnections))}
+                  tenantId={tenant.id}
+                  initialConnections={gatewayConnections}
+                  onSaved={() => {
+                    if (session?.user?.id) {
+                      fetchWorkspaceData(session.user.id);
+                    }
+                  }}
+                />
+              ) : (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800">
+                  {dataLoading
+                    ? 'Loading workspace gateway settings...'
+                    : 'Save your Workspace Profile above first to configure payment gateways.'}
                 </div>
               )}
-
-              <button
-                type="submit"
-                disabled={savingSettings}
-                className="px-5 py-2.5 bg-neutral-100 hover:bg-white text-neutral-950 font-semibold rounded-xl text-xs transition disabled:opacity-50 shadow"
-              >
-                {savingSettings ? 'Saving...' : 'Save Configuration'}
-              </button>
-            </form>
+            </div>
           </div>
         )}
       </main>
