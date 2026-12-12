@@ -26,6 +26,18 @@ interface GatewayConnectionRow {
   config: Record<string, unknown> | null;
 }
 
+function buildTenantSlug(businessName: string, fallbackSeed: string): string {
+  const base = (businessName || fallbackSeed || 'workspace')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+
+  const suffix = Math.random().toString(36).slice(2, 6);
+  return `${base || 'workspace'}-${suffix}`;
+}
+
 async function getAuthenticatedSupabase(req: Request) {
   const authHeader = req.headers.get('authorization');
   const bearerMatch = authHeader?.match(/^Bearer\s+(.+)$/i);
@@ -66,7 +78,7 @@ async function getAuthenticatedSupabase(req: Request) {
   return { supabase: cookieClient, user, authError };
 }
 
-function getWriteSupabaseClient(
+function getDbClient(
   userClient: Awaited<ReturnType<typeof getAuthenticatedSupabase>>['supabase']
 ) {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -112,7 +124,9 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const { data: membership, error: memberError } = await supabase
+  const db = getDbClient(supabase);
+
+  const { data: membership, error: memberError } = await db
     .from('tenant_members')
     .select('tenant_id, role')
     .eq('user_id', user.id)
@@ -133,12 +147,12 @@ export async function GET(req: Request) {
 
   const [{ data: tenant, error: tenantError }, { data: rows, error: gwError }] =
     await Promise.all([
-      supabase
+      db
         .from('tenants')
         .select('id, name, default_currency, payout_email')
         .eq('id', membership.tenant_id)
         .single(),
-      supabase
+      db
         .from('tenant_gateway_connections')
         .select(
           'id, tenant_id, provider, mode, public_key, secret_key, webhook_secret, status, config'
@@ -185,7 +199,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  const db = getWriteSupabaseClient(supabase);
+  const db = getDbClient(supabase);
 
   let { data: membership, error: memberError } = await db
     .from('tenant_members')
@@ -212,15 +226,16 @@ export async function POST(req: Request) {
       : user.email || null;
 
   if (!membership) {
-    const newTenant: TenantInsert = {
+    const newTenantPayload = {
       name: businessName,
+      slug: buildTenantSlug(businessName, user.email?.split('@')[0] ?? user.id),
       default_currency: defaultCurrency,
       payout_email: payoutEmail,
-    };
+    } as TenantInsert & { slug?: string };
 
     const { data: createdTenant, error: createTenantError } = await db
       .from('tenants')
-      .insert(newTenant)
+      .insert([newTenantPayload] as TenantInsert[])
       .select('id')
       .single();
 
@@ -278,8 +293,12 @@ export async function POST(req: Request) {
     (body.provider ? body : null);
 
   if (rawConn) {
-    const provider = String(rawConn.provider ?? '') as GatewayProvider;
-    const mode = String(rawConn.mode ?? 'test') as GatewayMode;
+    const provider = String(rawConn.provider ?? '')
+      .trim()
+      .toLowerCase() as GatewayProvider;
+    const mode = String(rawConn.mode ?? 'test')
+      .trim()
+      .toLowerCase() as GatewayMode;
 
     if (!VALID_PROVIDERS.has(provider)) {
       return NextResponse.json({ error: 'Invalid gateway provider' }, { status: 400 });
