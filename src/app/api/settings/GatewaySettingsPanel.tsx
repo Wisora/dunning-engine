@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
+import { createClient } from '@/lib/supabase/client';
 import type { GatewayMode, GatewayProvider } from '@/lib/dunning/types';
 
 export interface GatewayConnectionFormState {
@@ -84,11 +85,7 @@ export default function GatewaySettingsPanel({
       ...initialConnections,
       ...prev,
     }));
-  }, [initialConnections]);
-
-  useEffect(() => {
-    setConnections(initialConnections);
-  }, [tenantId]);
+  }, [initialConnections, tenantId]);
 
   const key = `${provider}:${mode}`;
   const current = normalizeConnection(connections[key], provider, mode);
@@ -171,10 +168,22 @@ export default function GatewaySettingsPanel({
     }
 
     try {
+      const supabase = createClient();
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      if (session?.access_token) {
+        headers.Authorization = `Bearer ${session.access_token}`;
+      }
+
       const res = await fetch('/api/settings', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           gatewayConnection: {
             tenantId,
@@ -200,7 +209,10 @@ export default function GatewaySettingsPanel({
       if (!res.ok) {
         setMessage({
           type: 'err',
-          text: (data as { error?: string }).error || 'Error saving gateway connection',
+          text:
+            res.status === 401
+              ? 'Session expired or missing. Please sign in again and retry saving.'
+              : (data as { error?: string }).error || 'Error saving gateway connection',
         });
       } else {
         const savedConn = (data as { connection?: GatewayConnectionFormState }).connection;
