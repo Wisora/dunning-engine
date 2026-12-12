@@ -5,7 +5,9 @@ import type { Database } from '@/types/database.types';
 import type { GatewayMode, GatewayProvider } from '@/lib/dunning/types';
 import type { GatewayConnectionFormState } from './GatewaySettingsPanel';
 
+type TenantInsert = Database['public']['Tables']['tenants']['Insert'];
 type TenantUpdate = Database['public']['Tables']['tenants']['Update'];
+type TenantMemberInsert = Database['public']['Tables']['tenant_members']['Insert'];
 type GatewayConnectionInsert =
   Database['public']['Tables']['tenant_gateway_connections']['Insert'];
 
@@ -64,6 +66,24 @@ async function getAuthenticatedSupabase(req: Request) {
   return { supabase: cookieClient, user, authError };
 }
 
+function getWriteSupabaseClient(
+  userClient: Awaited<ReturnType<typeof getAuthenticatedSupabase>>['supabase']
+) {
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  if (supabaseUrl && serviceRoleKey) {
+    return createSupabaseClient<Database>(supabaseUrl, serviceRoleKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    });
+  }
+
+  return userClient;
+}
+
 function rowToFormState(row: GatewayConnectionRow): GatewayConnectionFormState {
   const cfg = row.config ?? {};
   const rawPublicKey = row.public_key ?? '';
@@ -97,10 +117,18 @@ export async function GET(req: Request) {
     .select('tenant_id, role')
     .eq('user_id', user.id)
     .limit(1)
-    .single();
+    .maybeSingle();
 
-  if (memberError || !membership) {
-    return NextResponse.json({ error: 'No workspace found for user' }, { status: 404 });
+  if (memberError) {
+    return NextResponse.json({ error: memberError.message }, { status: 400 });
+  }
+
+  if (!membership) {
+    return NextResponse.json({
+      tenant: null,
+      connections: {},
+      paystack: null,
+    });
   }
 
   const [{ data: tenant, error: tenantError }, { data: rows, error: gwError }] =
@@ -157,15 +185,70 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
   }
 
-  const { data: membership, error: memberError } = await supabase
+  const db = getWriteSupabaseClient(supabase);
+
+  let { data: membership, error: memberError } = await db
     .from('tenant_members')
     .select('tenant_id')
     .eq('user_id', user.id)
     .limit(1)
-    .single();
+    .maybeSingle();
 
-  if (memberError || !membership) {
-    return NextResponse.json({ error: 'Workspace membership not found' }, { status: 404 });
+  if (memberError) {
+    return NextResponse.json({ error: memberError.message }, { status: 400 });
+  }
+
+  const businessName =
+    typeof body.businessName === 'string' && body.businessName.trim()
+      ? body.businessName.trim()
+      : user.email?.split('@')[0] || 'My Workspace';
+  const defaultCurrency =
+    typeof body.defaultCurrency === 'string' && body.defaultCurrency.trim()
+      ? body.defaultCurrency.trim().toUpperCase()
+      : 'USD';
+  const payoutEmail =
+    typeof body.payoneerEmail === 'string'
+      ? body.payoneerEmail.trim() || user.email || null
+      : user.email || null;
+
+  if (!membership) {
+    const newTenant: TenantInsert = {
+      name: businessName,
+      default_currency: defaultCurrency,
+      payout_email: payoutEmail,
+    };
+
+    const { data: createdTenant, error: createTenantError } = await db
+      .from('tenants')
+      .insert(newTenant)
+      .select('id')
+      .single();
+
+    if (createTenantError || !createdTenant) {
+      return NextResponse.json(
+        { error: createTenantError?.message ?? 'Failed to create workspace' },
+        { status: 400 }
+      );
+    }
+
+    const newMember: TenantMemberInsert = {
+      tenant_id: createdTenant.id,
+      user_id: user.id,
+      role: 'owner',
+    };
+
+    const { error: createMemberError } = await db
+      .from('tenant_members')
+      .insert(newMember);
+
+    if (createMemberError) {
+      return NextResponse.json(
+        { error: createMemberError.message },
+        { status: 400 }
+      );
+    }
+
+    membership = { tenant_id: createdTenant.id };
   }
 
   const tenantUpdate: TenantUpdate = {};
@@ -180,7 +263,7 @@ export async function POST(req: Request) {
   }
 
   if (Object.keys(tenantUpdate).length > 0) {
-    const { error: tenantError } = await supabase
+    const { error: tenantError } = await db
       .from('tenants')
       .update(tenantUpdate)
       .eq('id', membership.tenant_id);
@@ -205,7 +288,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'Invalid gateway mode' }, { status: 400 });
     }
 
-    const { data: existingConn } = await supabase
+    const { data: existingConn } = await db
       .from('tenant_gateway_connections')
       .select('config')
       .eq('tenant_id', membership.tenant_id)
@@ -306,7 +389,7 @@ export async function POST(req: Request) {
       updated_at: new Date().toISOString(),
     };
 
-    const { data: savedRow, error: gwError } = await supabase
+    const { data: savedRow, error: gwError } = await db
       .from('tenant_gateway_connections')
       .upsert(upsertPayload, { onConflict: 'tenant_id,provider,mode' })
       .select()
