@@ -1,3 +1,4 @@
+// src/lib/supabase/middleware.ts
 import { createServerClient } from '@supabase/ssr';
 import { NextResponse, type NextRequest } from 'next/server';
 import type { Database } from '@/types/database.types';
@@ -35,23 +36,8 @@ export async function updateSession(request: NextRequest) {
     },
   });
 
-  // Refreshing the auth token keeps session cookies valid for SSR and API routes
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  const pathname = request.nextUrl.pathname;
-  if (pathname.startsWith('/dashboard') && !user) {
-    const loginUrl = request.nextUrl.clone();
-    loginUrl.pathname = '/login';
-    loginUrl.searchParams.set('next', pathname);
-
-    const redirectResponse = NextResponse.redirect(loginUrl);
-    supabaseResponse.cookies.getAll().forEach((cookie) => {
-      redirectResponse.cookies.set(cookie.name, cookie.value);
-    });
-    return redirectResponse;
-  }
+  // Refreshes expired auth cookies across requests without redirecting away from /dashboard
+  await supabase.auth.getUser();
 
   return supabaseResponse;
 }
