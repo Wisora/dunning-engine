@@ -149,7 +149,7 @@ export async function GET(req: Request) {
     await Promise.all([
       db
         .from('tenants')
-        .select('id, name, default_currency, payout_email')
+        .select('id, name, default_currency, payout_email, support_email')
         .eq('id', membership.tenant_id)
         .single(),
       db
@@ -224,6 +224,10 @@ export async function POST(req: Request) {
     typeof body.payoneerEmail === 'string'
       ? body.payoneerEmail.trim() || user.email || null
       : user.email || null;
+  const supportEmail =
+    typeof body.supportEmail === 'string' && body.supportEmail.trim()
+      ? body.supportEmail.trim()
+      : payoutEmail || user.email || 'support@example.com';
 
   if (!membership) {
     const newTenantPayload = {
@@ -231,6 +235,7 @@ export async function POST(req: Request) {
       slug: buildTenantSlug(businessName, user.email?.split('@')[0] ?? user.id),
       default_currency: defaultCurrency,
       payout_email: payoutEmail,
+      support_email: supportEmail,
     } as TenantInsert & { slug?: string };
 
     const { data: createdTenant, error: createTenantError } = await db
@@ -254,7 +259,7 @@ export async function POST(req: Request) {
 
     const { error: createMemberError } = await db
       .from('tenant_members')
-      .insert(newMember);
+      .insert([newMember]);
 
     if (createMemberError) {
       return NextResponse.json(
@@ -275,6 +280,9 @@ export async function POST(req: Request) {
   }
   if (typeof body.payoneerEmail === 'string') {
     tenantUpdate.payout_email = body.payoneerEmail.trim() || null;
+  }
+  if (typeof body.supportEmail === 'string' && body.supportEmail.trim()) {
+    tenantUpdate.support_email = body.supportEmail.trim();
   }
 
   if (Object.keys(tenantUpdate).length > 0) {
