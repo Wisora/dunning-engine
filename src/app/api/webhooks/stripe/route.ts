@@ -107,12 +107,12 @@ function resolveTenantId(
 }
 
 async function resolveStripeSecret(
-  tenantId: string | null,
+  tenantId: string,
   mode: GatewayMode
-): Promise<{ webhookSecret: string | null }> {
+): Promise<{ webhookSecret: string | null; disabled: boolean }> {
   const supabase = getServiceRoleClient();
 
-  if (tenantId && supabase) {
+  if (supabase) {
     const { data: conn } = await supabase
       .from('tenant_gateway_connections')
       .select('webhook_secret, secret_key, status')
@@ -122,13 +122,13 @@ async function resolveStripeSecret(
       .maybeSingle();
 
     if (conn?.status === 'disabled') {
-      return { webhookSecret: null };
+      return { webhookSecret: null, disabled: true };
     }
 
     const secretFromDb =
       conn?.webhook_secret?.trim() || conn?.secret_key?.trim() || null;
     if (secretFromDb) {
-      return { webhookSecret: secretFromDb };
+      return { webhookSecret: secretFromDb, disabled: false };
     }
   }
 
@@ -137,7 +137,10 @@ async function resolveStripeSecret(
       ? process.env.STRIPE_LIVE_WEBHOOK_SECRET || process.env.STRIPE_WEBHOOK_SECRET || null
       : process.env.STRIPE_TEST_WEBHOOK_SECRET || process.env.STRIPE_WEBHOOK_SECRET || null;
 
-  return { webhookSecret: envSecret?.trim() || null };
+  return {
+    webhookSecret: envSecret?.trim() || null,
+    disabled: false,
+  };
 }
 
 function mapStripeFailureToNormalizedEvent(
@@ -191,16 +194,30 @@ function mapStripeFailureToNormalizedEvent(
     externalReference = String(
       dataObj.id ?? dataObj.payment_intent ?? externalEventId
     );
+
+    const customerObj =
+      typeof dataObj.customer === 'object' && dataObj.customer !== null
+        ? (dataObj.customer as Record<string, unknown>)
+        : null;
+
+    customerExternalId =
+      typeof dataObj.customer === 'string'
+        ? dataObj.customer
+        : typeof customerObj?.id === 'string'
+          ? customerObj.id
+          : null;
     customerEmail =
       typeof dataObj.customer_email === 'string' && dataObj.customer_email.trim()
         ? dataObj.customer_email.trim()
-        : null;
+        : typeof customerObj?.email === 'string' && customerObj.email.trim()
+          ? customerObj.email.trim()
+          : null;
     customerName =
       typeof dataObj.customer_name === 'string' && dataObj.customer_name.trim()
         ? dataObj.customer_name.trim()
-        : null;
-    customerExternalId =
-      typeof dataObj.customer === 'string' ? dataObj.customer : null;
+        : typeof customerObj?.name === 'string' && customerObj.name.trim()
+          ? customerObj.name.trim()
+          : null;
 
     const lastError =
       (typeof dataObj.last_payment_error === 'object' && dataObj.last_payment_error !== null
@@ -325,9 +342,23 @@ export async function POST(req: Request) {
       ? (eventData.object as Record<string, unknown>)
       : {};
 
-  const mode: GatewayMode = stripeEvent.livemode === true ? 'live' : 'test';
   const tenantId = resolveTenantId(req, stripeEvent, dataObj);
-  const { webhookSecret } = await resolveStripeSecret(tenantId, mode);
+  if (!tenantId) {
+    return NextResponse.json(
+      { error: 'Missing tenantId query parameter or metadata.tenant_id' },
+      { status: 400 }
+    );
+  }
+
+  const mode: GatewayMode = stripeEvent.livemode === true ? 'live' : 'test';
+  const { webhookSecret, disabled } = await resolveStripeSecret(tenantId, mode);
+
+  if (disabled) {
+    return NextResponse.json(
+      { error: `Stripe ${mode} connection is disabled for this workspace` },
+      { status: 403 }
+    );
+  }
 
   if (!webhookSecret) {
     return NextResponse.json(
@@ -339,13 +370,6 @@ export async function POST(req: Request) {
   const isValid = verifyStripeSignature(rawBody, signatureHeader, webhookSecret);
   if (!isValid) {
     return NextResponse.json({ error: 'Invalid Stripe signature' }, { status: 401 });
-  }
-
-  if (!tenantId) {
-    return NextResponse.json(
-      { error: 'Missing tenantId query parameter or metadata.tenant_id' },
-      { status: 400 }
-    );
   }
 
   const normalizedEvent = mapStripeFailureToNormalizedEvent(stripeEvent, tenantId);

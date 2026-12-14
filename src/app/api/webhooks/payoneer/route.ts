@@ -133,12 +133,12 @@ function resolveTenantId(
 }
 
 async function resolvePayoneerSecret(
-  tenantId: string | null,
+  tenantId: string,
   mode: GatewayMode
-): Promise<{ webhookSecret: string | null }> {
+): Promise<{ webhookSecret: string | null; disabled: boolean }> {
   const supabase = getServiceRoleClient();
 
-  if (tenantId && supabase) {
+  if (supabase) {
     const { data: conn } = await supabase
       .from('tenant_gateway_connections')
       .select('webhook_secret, secret_key, status')
@@ -148,13 +148,13 @@ async function resolvePayoneerSecret(
       .maybeSingle();
 
     if (conn?.status === 'disabled') {
-      return { webhookSecret: null };
+      return { webhookSecret: null, disabled: true };
     }
 
     const dbSecret =
       conn?.webhook_secret?.trim() || conn?.secret_key?.trim() || null;
     if (dbSecret) {
-      return { webhookSecret: dbSecret };
+      return { webhookSecret: dbSecret, disabled: false };
     }
   }
 
@@ -167,7 +167,10 @@ async function resolvePayoneerSecret(
         process.env.PAYONEER_WEBHOOK_SECRET ||
         null;
 
-  return { webhookSecret: envSecret?.trim() || null };
+  return {
+    webhookSecret: envSecret?.trim() || null,
+    disabled: false,
+  };
 }
 
 function parseAmountMinor(rawObj: Record<string, unknown>, currency: string): number {
@@ -192,6 +195,7 @@ function parseAmountMinor(rawObj: Record<string, unknown>, currency: string): nu
 
 function mapPayoneerFailureToNormalizedEvent(
   payload: Record<string, unknown>,
+  rawBody: string,
   tenantId: string,
   mode: GatewayMode
 ): NormalizedPaymentFailureEvent | null {
@@ -229,23 +233,31 @@ function mapPayoneerFailureToNormalizedEvent(
       .toUpperCase() || 'USD';
   const amountMinor = parseAmountMinor(dataObj, currency);
 
-  const externalEventId = String(
-    payload.event_id ??
-      payload.id ??
-      dataObj.event_id ??
-      dataObj.transaction_id ??
-      dataObj.payment_id ??
-      crypto.randomUUID()
-  );
-
   const externalReference = String(
     dataObj.reference ??
       dataObj.transaction_id ??
       dataObj.payment_id ??
       dataObj.order_id ??
       dataObj.id ??
-      externalEventId
+      ''
+  ).trim();
+
+  const fallbackDigest = crypto
+    .createHash('sha256')
+    .update(rawBody, 'utf8')
+    .digest('hex')
+    .slice(0, 24);
+
+  const externalEventId = String(
+    payload.event_id ??
+      payload.id ??
+      dataObj.event_id ??
+      (externalReference
+        ? `${eventType || 'event'}:${externalReference}:${status || 'failed'}`
+        : `payoneer:${fallbackDigest}`)
   );
+
+  const resolvedReference = externalReference || externalEventId;
 
   const customerEmail =
     typeof dataObj.customer_email === 'string' && dataObj.customer_email.trim()
@@ -317,7 +329,7 @@ function mapPayoneerFailureToNormalizedEvent(
     provider: 'payoneer',
     mode,
     externalEventId,
-    externalReference,
+    externalReference: resolvedReference,
     customerEmail,
     customerName,
     customerExternalId,
@@ -347,9 +359,23 @@ export async function POST(req: Request) {
       ? (payload.data as Record<string, unknown>)
       : payload;
 
-  const mode = resolveMode(payload, dataObj, req);
   const tenantId = resolveTenantId(req, payload, dataObj);
-  const { webhookSecret } = await resolvePayoneerSecret(tenantId, mode);
+  if (!tenantId) {
+    return NextResponse.json(
+      { error: 'Missing tenantId query parameter or metadata.tenant_id' },
+      { status: 400 }
+    );
+  }
+
+  const mode = resolveMode(payload, dataObj, req);
+  const { webhookSecret, disabled } = await resolvePayoneerSecret(tenantId, mode);
+
+  if (disabled) {
+    return NextResponse.json(
+      { error: `Payoneer ${mode} connection is disabled for this workspace` },
+      { status: 403 }
+    );
+  }
 
   if (!webhookSecret) {
     return NextResponse.json(
@@ -363,15 +389,9 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Invalid Payoneer signature' }, { status: 401 });
   }
 
-  if (!tenantId) {
-    return NextResponse.json(
-      { error: 'Missing tenantId query parameter or metadata.tenant_id' },
-      { status: 400 }
-    );
-  }
-
   const normalizedEvent = mapPayoneerFailureToNormalizedEvent(
     payload,
+    rawBody,
     tenantId,
     mode
   );

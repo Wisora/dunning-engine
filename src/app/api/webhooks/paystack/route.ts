@@ -68,12 +68,12 @@ function resolveTenantId(
 }
 
 async function resolvePaystackSecret(
-  tenantId: string | null,
+  tenantId: string,
   mode: GatewayMode
-): Promise<{ secretKey: string | null; isTenantScoped: boolean }> {
+): Promise<{ secretKey: string | null; disabled: boolean }> {
   const supabase = getServiceRoleClient();
 
-  if (tenantId && supabase) {
+  if (supabase) {
     const { data: conn } = await supabase
       .from('tenant_gateway_connections')
       .select('secret_key, status')
@@ -83,7 +83,7 @@ async function resolvePaystackSecret(
       .maybeSingle();
 
     if (conn?.status === 'disabled') {
-      return { secretKey: null, isTenantScoped: true };
+      return { secretKey: null, disabled: true };
     }
 
     const dbSecret =
@@ -92,7 +92,7 @@ async function resolvePaystackSecret(
         : null;
 
     if (dbSecret) {
-      return { secretKey: dbSecret, isTenantScoped: true };
+      return { secretKey: dbSecret, disabled: false };
     }
   }
 
@@ -103,7 +103,7 @@ async function resolvePaystackSecret(
 
   return {
     secretKey: envSecret?.trim() || null,
-    isTenantScoped: false,
+    disabled: false,
   };
 }
 
@@ -169,7 +169,7 @@ function mapPaystackFailureToNormalizedEvent(
     dataObj.reference ?? dataObj.id ?? `paystack_${Date.now()}`
   );
   const externalEventId = String(
-    payload.id ?? dataObj.id ?? `${eventName}:${reference}:${status}`
+    payload.id ?? `${eventName || 'event'}:${reference}:${status || 'failed'}`
   );
 
   const customerObj =
@@ -200,7 +200,7 @@ function mapPaystackFailureToNormalizedEvent(
         ? dataObj.gateway_response.trim()
         : null;
 
-  const occurredAtRaw = dataObj.paid_at ?? dataObj.created_at ?? payload.created_at;
+  const occurredAtRaw = dataObj.created_at ?? payload.created_at ?? dataObj.paid_at;
   const parsedDate = occurredAtRaw ? new Date(String(occurredAtRaw)) : new Date();
   const occurredAt = Number.isNaN(parsedDate.getTime())
     ? new Date().toISOString()
@@ -247,9 +247,23 @@ export async function POST(req: Request) {
       ? (payload.data as Record<string, unknown>)
       : {};
 
-  const mode = resolveMode(payload, dataObj);
   const tenantId = resolveTenantId(req, payload, dataObj);
-  const { secretKey } = await resolvePaystackSecret(tenantId, mode);
+  if (!tenantId) {
+    return NextResponse.json(
+      { error: 'Missing tenantId query parameter or metadata.tenant_id' },
+      { status: 400 }
+    );
+  }
+
+  const mode = resolveMode(payload, dataObj);
+  const { secretKey, disabled } = await resolvePaystackSecret(tenantId, mode);
+
+  if (disabled) {
+    return NextResponse.json(
+      { error: `Paystack ${mode} connection is disabled for this workspace` },
+      { status: 403 }
+    );
+  }
 
   if (!secretKey) {
     return NextResponse.json(
@@ -261,13 +275,6 @@ export async function POST(req: Request) {
   const isValid = verifyPaystackSignature(rawBody, signatureHeader, secretKey);
   if (!isValid) {
     return NextResponse.json({ error: 'Invalid Paystack signature' }, { status: 401 });
-  }
-
-  if (!tenantId) {
-    return NextResponse.json(
-      { error: 'Missing tenantId query parameter or metadata.tenant_id' },
-      { status: 400 }
-    );
   }
 
   const normalizedEvent = mapPaystackFailureToNormalizedEvent(
