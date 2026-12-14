@@ -81,10 +81,8 @@ export default function GatewaySettingsPanel({
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
-    setConnections((prev) => ({
-      ...initialConnections,
-      ...prev,
-    }));
+    setConnections(initialConnections);
+    setMessage(null);
   }, [initialConnections, tenantId]);
 
   const key = `${provider}:${mode}`;
@@ -118,6 +116,8 @@ export default function GatewaySettingsPanel({
       return;
     }
 
+    setMessage((prev) => (prev?.type === 'err' ? null : prev));
+
     setConnections((prev) => {
       const base = normalizeConnection(prev[key], provider, mode);
       return {
@@ -147,18 +147,17 @@ export default function GatewaySettingsPanel({
     setSaving(true);
     setMessage(null);
 
-    const cleanPublicKey = isEmailValue(current.publicKey.trim())
-      ? ''
-      : current.publicKey.trim();
+    const trimmedPublicKey = current.publicKey.trim();
+    const cleanPublicKey = isEmailValue(trimmedPublicKey) ? '' : trimmedPublicKey;
     const cleanSecretKey = current.secretKey.trim();
     const cleanWebhookSecret = current.webhookSecret.trim();
     const cleanAccountEmail =
       (current.accountEmail ?? '').trim() ||
-      (isEmailValue(current.publicKey.trim()) ? current.publicKey.trim() : '');
+      (isEmailValue(trimmedPublicKey) ? trimmedPublicKey : '');
     const cleanProgramId = current.payoneerProgramId.trim();
     const cleanAccountRef = current.payoneerAccountRef.trim();
 
-    if (isEmailValue(current.publicKey.trim())) {
+    if (isEmailValue(trimmedPublicKey)) {
       setSaving(false);
       setMessage({
         type: 'err',
@@ -169,21 +168,31 @@ export default function GatewaySettingsPanel({
 
     try {
       const supabase = createClient();
-      const {
+      let {
         data: { session },
       } = await supabase.auth.getSession();
 
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
-      if (session?.access_token) {
-        headers.Authorization = `Bearer ${session.access_token}`;
+      if (!session?.access_token) {
+        const refreshed = await supabase.auth.refreshSession();
+        session = refreshed.data.session;
+      }
+
+      if (!session?.access_token) {
+        setSaving(false);
+        setMessage({
+          type: 'err',
+          text: 'Session expired or missing. Please sign in again and retry saving.',
+        });
+        return;
       }
 
       const res = await fetch('/api/settings', {
         method: 'POST',
         credentials: 'include',
-        headers,
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`,
+        },
         body: JSON.stringify({
           gatewayConnection: {
             tenantId,

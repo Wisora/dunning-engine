@@ -1,8 +1,8 @@
 'use client';
 
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
-import { createClient, Session } from '@supabase/supabase-js';
-import { Database } from '@/types/database.types';
+import type { Session } from '@supabase/supabase-js';
+import { createClient } from '@/lib/supabase/client';
 import { SiteFooter } from '@/components/SiteFooter';
 import GatewaySettingsPanel, {
   type GatewayConnectionFormState,
@@ -11,10 +11,7 @@ import GatewaySettingsPanel, {
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
 
-const supabase = createClient<Database>(
-  supabaseUrl || 'https://placeholder.supabase.co',
-  supabaseAnonKey || 'placeholder-anon-key'
-);
+const supabase = createClient();
 
 interface WorkspaceTenant {
   id: string;
@@ -205,7 +202,11 @@ export default function FounderDashboard() {
       setDataLoading(true);
       try {
         let resolvedTenant: WorkspaceTenant | null = null;
-        const resolvedToken = accessToken ?? session?.access_token ?? null;
+        const {
+          data: { session: liveSession },
+        } = await supabase.auth.getSession();
+        const resolvedToken =
+          accessToken ?? liveSession?.access_token ?? session?.access_token ?? null;
 
         const settingsRes = await fetch('/api/settings', {
           method: 'GET',
@@ -536,7 +537,12 @@ export default function FounderDashboard() {
 
   // 6. Paystack Subscription Checkout via Server Route
   const handlePaystackCheckout = async (tier: Tier, currency: 'ZAR' | 'USD') => {
-    if (!session?.access_token) {
+    const {
+      data: { session: latestSession },
+    } = await supabase.auth.getSession();
+    const token = latestSession?.access_token ?? session?.access_token;
+
+    if (!token) {
       setAuthError('Please sign in again before starting a subscription.');
       return;
     }
@@ -550,7 +556,7 @@ export default function FounderDashboard() {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.access_token}`,
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           tier: tier.name.toLowerCase(),
@@ -1329,9 +1335,15 @@ export default function FounderDashboard() {
                   key={tenant.id}
                   tenantId={tenant.id}
                   initialConnections={gatewayConnections}
-                  onSaved={() => {
+                  onSaved={async () => {
                     if (session?.user?.id) {
-                      fetchWorkspaceData(session.user.id, session.access_token);
+                      const {
+                        data: { session: latest },
+                      } = await supabase.auth.getSession();
+                      fetchWorkspaceData(
+                        session.user.id,
+                        latest?.access_token ?? session.access_token
+                      );
                     }
                   }}
                 />

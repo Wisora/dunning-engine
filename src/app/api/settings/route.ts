@@ -271,6 +271,22 @@ export async function POST(req: Request) {
     membership = { tenant_id: createdTenant.id };
   }
 
+  const rawConn =
+    (body.gatewayConnection as Record<string, unknown> | undefined) ??
+    (body.provider ? body : null);
+
+  if (
+    rawConn &&
+    typeof rawConn.tenantId === 'string' &&
+    rawConn.tenantId.trim() &&
+    rawConn.tenantId.trim() !== membership.tenant_id
+  ) {
+    return NextResponse.json(
+      { error: 'Workspace mismatch for authenticated user' },
+      { status: 403 }
+    );
+  }
+
   const tenantUpdate: TenantUpdate = {};
   if (typeof body.businessName === 'string' && body.businessName.trim()) {
     tenantUpdate.name = body.businessName.trim();
@@ -296,10 +312,6 @@ export async function POST(req: Request) {
     }
   }
 
-  const rawConn =
-    (body.gatewayConnection as Record<string, unknown> | undefined) ??
-    (body.provider ? body : null);
-
   if (rawConn) {
     const provider = String(rawConn.provider ?? '')
       .trim()
@@ -317,7 +329,7 @@ export async function POST(req: Request) {
 
     const { data: existingConn } = await db
       .from('tenant_gateway_connections')
-      .select('config')
+      .select('public_key, secret_key, webhook_secret, config')
       .eq('tenant_id', membership.tenant_id)
       .eq('provider', provider)
       .eq('mode', mode)
@@ -388,13 +400,17 @@ export async function POST(req: Request) {
         ? rawConn.enabled
         : rawConn.status !== 'disabled';
 
+    const resolvedPublicKey = publicKey || existingConn?.public_key || null;
+    const resolvedSecretKey = secretKey || existingConn?.secret_key || null;
+    const resolvedWebhookSecret = webhookSecret || existingConn?.webhook_secret || null;
+
     const status = !enabled
       ? 'disabled'
       : provider === 'payoneer'
-        ? programId || accountRef || webhookSecret || accountEmail
+        ? programId || accountRef || resolvedWebhookSecret || accountEmail
           ? 'active'
           : 'pending'
-        : publicKey && secretKey
+        : resolvedPublicKey && resolvedSecretKey
           ? 'active'
           : 'pending';
 
@@ -402,9 +418,9 @@ export async function POST(req: Request) {
       tenant_id: membership.tenant_id,
       provider,
       mode,
-      public_key: publicKey || null,
-      secret_key: secretKey || null,
-      webhook_secret: webhookSecret || null,
+      public_key: resolvedPublicKey,
+      secret_key: resolvedSecretKey,
+      webhook_secret: resolvedWebhookSecret,
       status,
       config: {
         ...existingConfig,
@@ -419,7 +435,9 @@ export async function POST(req: Request) {
     const { data: savedRow, error: gwError } = await db
       .from('tenant_gateway_connections')
       .upsert(upsertPayload, { onConflict: 'tenant_id,provider,mode' })
-      .select()
+      .select(
+        'id, tenant_id, provider, mode, public_key, secret_key, webhook_secret, status, config'
+      )
       .single();
 
     if (gwError) {
