@@ -22,6 +22,7 @@ export interface NormalizedPaymentFailureEvent {
   mode: GatewayMode;
   externalEventId: string;
   externalReference: string; // e.g., transaction reference, invoice ID, or payment intent ID
+  externalSubscriptionId?: string | null;
   customerEmail: string | null;
   customerName?: string | null;
   customerExternalId: string | null;

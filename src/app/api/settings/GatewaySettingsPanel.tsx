@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import type { GatewayMode, GatewayProvider } from '@/lib/dunning/types';
 
@@ -29,6 +29,8 @@ const PROVIDERS: { id: GatewayProvider; label: string; summary: string }[] = [
   { id: 'stripe', label: 'Stripe', summary: 'Global cards, subscriptions & invoices' },
   { id: 'payoneer', label: 'Payoneer', summary: 'Cross-border B2B & international payouts/collections' },
 ];
+
+const MODES: GatewayMode[] = ['test', 'live'];
 
 function isEmailValue(value: string): boolean {
   return value.includes('@');
@@ -68,10 +70,13 @@ function normalizeConnection(
 
 export default function GatewaySettingsPanel({
   tenantId,
-  baseUrl = 'https://dunningengine.wisorainnovations.com',
+  baseUrl,
   initialConnections,
   onSaved,
 }: Props) {
+  const supabase = useMemo(() => createClient(), []);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [provider, setProvider] = useState<GatewayProvider>('paystack');
   const [mode, setMode] = useState<GatewayMode>('test');
   const [connections, setConnections] =
@@ -85,10 +90,26 @@ export default function GatewaySettingsPanel({
     setMessage(null);
   }, [initialConnections, tenantId]);
 
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
   const key = `${provider}:${mode}`;
   const current = normalizeConnection(connections[key], provider, mode);
 
-  const webhookUrl = `${baseUrl}/api/webhooks/${provider}?tenantId=${encodeURIComponent(tenantId)}`;
+  const resolvedBaseUrl =
+    baseUrl?.trim() ||
+    (typeof window !== 'undefined'
+      ? window.location.origin
+      : 'https://dunningengine.wisorainnovations.com');
+
+  const webhookUrl = `${resolvedBaseUrl}/api/webhooks/${provider}?tenantId=${encodeURIComponent(
+    tenantId
+  )}`;
 
   function updateField<K extends keyof GatewayConnectionFormState>(
     field: K,
@@ -134,9 +155,17 @@ export default function GatewaySettingsPanel({
 
   async function handleCopyWebhook() {
     try {
-      await navigator.clipboard?.writeText(webhookUrl);
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard unavailable');
+      }
+      await navigator.clipboard.writeText(webhookUrl);
       setCopiedWebhook(true);
-      setTimeout(() => setCopiedWebhook(false), 2000);
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        setCopiedWebhook(false);
+      }, 2000);
     } catch {
       setMessage({ type: 'err', text: 'Could not copy webhook URL to clipboard.' });
     }
@@ -144,6 +173,8 @@ export default function GatewaySettingsPanel({
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
+    if (saving) return;
+
     setSaving(true);
     setMessage(null);
 
@@ -167,7 +198,6 @@ export default function GatewaySettingsPanel({
     }
 
     try {
-      const supabase = createClient();
       let {
         data: { session },
       } = await supabase.auth.getSession();
@@ -214,21 +244,24 @@ export default function GatewaySettingsPanel({
         }),
       });
 
-      const data = await res.json().catch(() => ({}));
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        connection?: GatewayConnectionFormState;
+      };
+
       if (!res.ok) {
         setMessage({
           type: 'err',
           text:
             res.status === 401
               ? 'Session expired or missing. Please sign in again and retry saving.'
-              : (data as { error?: string }).error || 'Error saving gateway connection',
+              : data.error || 'Error saving gateway connection',
         });
       } else {
-        const savedConn = (data as { connection?: GatewayConnectionFormState }).connection;
-        if (savedConn) {
+        if (data.connection) {
           setConnections((prev) => ({
             ...prev,
-            [key]: normalizeConnection(savedConn, provider, mode),
+            [key]: normalizeConnection(data.connection, provider, mode),
           }));
         }
         setMessage({
@@ -275,7 +308,7 @@ export default function GatewaySettingsPanel({
         </div>
 
         <div className="inline-flex rounded-lg border p-1">
-          {(['test', 'live'] as GatewayMode[]).map((m) => (
+          {MODES.map((m) => (
             <button
               key={m}
               type="button"
@@ -349,6 +382,7 @@ export default function GatewaySettingsPanel({
               <input
                 id={`gateway-secret-key-${provider}-${mode}`}
                 type="password"
+                autoComplete="off"
                 value={current.secretKey}
                 onChange={(e) => updateField('secretKey', e.target.value)}
                 placeholder={mode === 'test' ? 'sk_test_...' : 'sk_live_...'}
@@ -369,6 +403,7 @@ export default function GatewaySettingsPanel({
             <input
               id={`gateway-webhook-secret-stripe-${mode}`}
               type="password"
+              autoComplete="off"
               value={current.webhookSecret}
               onChange={(e) => updateField('webhookSecret', e.target.value)}
               placeholder="whsec_..."
@@ -423,6 +458,7 @@ export default function GatewaySettingsPanel({
               <input
                 id={`gateway-webhook-secret-payoneer-${mode}`}
                 type="password"
+                autoComplete="off"
                 value={current.webhookSecret}
                 onChange={(e) => updateField('webhookSecret', e.target.value)}
                 placeholder="Enter Payoneer webhook secret"
@@ -434,9 +470,12 @@ export default function GatewaySettingsPanel({
       </div>
 
       <div>
-        <label className="block text-sm font-medium mb-1">Webhook Endpoint URL</label>
+        <label htmlFor={`gateway-webhook-url-${provider}-${mode}`} className="block text-sm font-medium mb-1">
+          Webhook Endpoint URL
+        </label>
         <div className="flex gap-2">
           <input
+            id={`gateway-webhook-url-${provider}-${mode}`}
             type="text"
             readOnly
             value={webhookUrl}
@@ -444,7 +483,7 @@ export default function GatewaySettingsPanel({
           />
           <button
             type="button"
-            onClick={handleCopyWebhook}
+            onClick={() => void handleCopyWebhook()}
             className="rounded-lg border px-3 py-2 text-xs font-medium hover:bg-gray-50"
           >
             {copiedWebhook ? 'Copied!' : 'Copy'}

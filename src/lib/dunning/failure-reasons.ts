@@ -1,5 +1,14 @@
 import type { GatewayProvider, NormalizedFailureReason } from './types';
 
+function hasTerm(text: string, term: string): boolean {
+  if (!text || !term) return false;
+  if (!term.includes(' ') && !term.includes('_')) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\b${escaped}\\b`, 'i').test(text);
+  }
+  return text.includes(term);
+}
+
 export function normalizeFailureReason(
   _provider: GatewayProvider,
   rawCode?: string | null,
@@ -17,11 +26,11 @@ export function normalizeFailureReason(
   if (
     code === '05' ||
     code === '51' ||
-    combined.includes('insufficient') ||
-    combined.includes('not sufficient funds') ||
-    combined.includes('over_credit_limit') ||
-    combined.includes('withdrawal_count_exceeded') ||
-    combined.includes('exceeds withdrawal')
+    hasTerm(combined, 'insufficient') ||
+    hasTerm(combined, 'not sufficient funds') ||
+    hasTerm(combined, 'over_credit_limit') ||
+    hasTerm(combined, 'withdrawal_count_exceeded') ||
+    hasTerm(combined, 'exceeds withdrawal')
   ) {
     return 'insufficient_funds';
   }
@@ -30,40 +39,40 @@ export function normalizeFailureReason(
   if (
     code === '14' ||
     code === '54' ||
-    combined.includes('expired') ||
-    combined.includes('invalid_card') ||
-    combined.includes('invalid card') ||
-    combined.includes('incorrect_number') ||
-    combined.includes('incorrect number') ||
-    combined.includes('invalid_account') ||
-    combined.includes('invalid account')
+    hasTerm(combined, 'expired') ||
+    hasTerm(combined, 'invalid_card') ||
+    hasTerm(combined, 'invalid card') ||
+    hasTerm(combined, 'incorrect_number') ||
+    hasTerm(combined, 'incorrect number') ||
+    hasTerm(combined, 'invalid_account') ||
+    hasTerm(combined, 'invalid account')
   ) {
     return 'card_expired_or_invalid';
   }
 
   // 3. 3DS / SCA / customer authentication required
   if (
-    combined.includes('authentication') ||
-    combined.includes('3ds') ||
-    combined.includes('3d secure') ||
-    combined.includes('action_required') ||
-    combined.includes('sca')
+    hasTerm(combined, 'authentication') ||
+    hasTerm(combined, '3ds') ||
+    hasTerm(combined, '3d secure') ||
+    hasTerm(combined, 'action_required') ||
+    hasTerm(combined, 'sca')
   ) {
     return 'authentication_required';
   }
 
   // 4. Issuer / bank decline
   if (
-    combined.includes('do_not_honor') ||
-    combined.includes('do not honor') ||
-    combined.includes('generic_decline') ||
-    combined.includes('card_declined') ||
-    combined.includes('declined') ||
-    combined.includes('decline') ||
-    combined.includes('restricted_card') ||
-    combined.includes('stolen_card') ||
-    combined.includes('lost_card') ||
-    combined.includes('pickup_card')
+    hasTerm(combined, 'do_not_honor') ||
+    hasTerm(combined, 'do not honor') ||
+    hasTerm(combined, 'generic_decline') ||
+    hasTerm(combined, 'card_declined') ||
+    hasTerm(combined, 'declined') ||
+    hasTerm(combined, 'decline') ||
+    hasTerm(combined, 'restricted_card') ||
+    hasTerm(combined, 'stolen_card') ||
+    hasTerm(combined, 'lost_card') ||
+    hasTerm(combined, 'pickup_card')
   ) {
     return 'issuer_declined';
   }
@@ -71,17 +80,17 @@ export function normalizeFailureReason(
   // 5. Gateway, network, or temporary processor errors
   if (
     code === '91' ||
-    combined.includes('timeout') ||
-    combined.includes('timed out') ||
-    combined.includes('temporarily') ||
-    combined.includes('processing_error') ||
-    combined.includes('processing error') ||
-    combined.includes('issuer_not_available') ||
-    combined.includes('gateway') ||
-    combined.includes('network') ||
-    combined.includes('rate_limit') ||
-    combined.includes('rate limit') ||
-    combined.includes('try again')
+    hasTerm(combined, 'timeout') ||
+    hasTerm(combined, 'timed out') ||
+    hasTerm(combined, 'temporarily') ||
+    hasTerm(combined, 'processing_error') ||
+    hasTerm(combined, 'processing error') ||
+    hasTerm(combined, 'issuer_not_available') ||
+    hasTerm(combined, 'gateway') ||
+    hasTerm(combined, 'network') ||
+    hasTerm(combined, 'rate_limit') ||
+    hasTerm(combined, 'rate limit') ||
+    hasTerm(combined, 'try again')
   ) {
     return 'gateway_or_network_error';
   }

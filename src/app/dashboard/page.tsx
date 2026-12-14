@@ -1,17 +1,12 @@
 'use client';
 
-import React, { useEffect, useState, useMemo, useCallback } from 'react';
+import React, { useEffect, useState, useMemo, useCallback, useRef } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/client';
 import { SiteFooter } from '@/components/SiteFooter';
 import GatewaySettingsPanel, {
   type GatewayConnectionFormState,
 } from '@/app/api/settings/GatewaySettingsPanel';
-
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-
-const supabase = createClient();
 
 interface WorkspaceTenant {
   id: string;
@@ -44,6 +39,7 @@ interface DunningCaseRow {
 
 type BillingInterval = 'monthly' | 'annual';
 type InvoiceFilter = 'all' | 'pending' | 'retrying' | 'recovered' | 'failed';
+type DashboardTab = 'overview' | 'pricing' | 'settings';
 
 interface Tier {
   name: string;
@@ -59,8 +55,13 @@ interface Tier {
 const CURRENCIES = ['ZAR', 'USD', 'EUR', 'GBP', 'NGN', 'KES'];
 const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
 
+function normalizeCurrencyCode(code: string | null | undefined, fallback = 'ZAR'): string {
+  const normalized = (code || fallback).trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(normalized) ? normalized : fallback;
+}
+
 function minorToMajor(amountMinor: number, currency: string): number {
-  const code = (currency || 'ZAR').trim().toUpperCase();
+  const code = normalizeCurrencyCode(currency);
   const divisor = ZERO_DECIMAL_CURRENCIES.has(code) ? 1 : 100;
   return Number(amountMinor || 0) / divisor;
 }
@@ -112,7 +113,15 @@ const TIERS: Tier[] = [
 ];
 
 export default function FounderDashboard() {
-  const isSupabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+  const supabase = useMemo(() => createClient(), []);
+  const isSupabaseConfigured = Boolean(
+    process.env.NEXT_PUBLIC_SUPABASE_URL && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+  );
+
+  const mountedRef = useRef(true);
+  const fetchSeqRef = useRef(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyingIdsRef = useRef<Set<string>>(new Set());
 
   // --- Auth State ---
   const [session, setSession] = useState<Session | null>(null);
@@ -133,11 +142,12 @@ export default function FounderDashboard() {
   >({});
   const [cases, setCases] = useState<DunningCaseRow[]>([]);
   const [dataLoading, setDataLoading] = useState<boolean>(false);
-  const [activeTab, setActiveTab] = useState<'overview' | 'settings' | 'pricing'>('overview');
+  const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
   const [billingInterval, setBillingInterval] = useState<BillingInterval>('monthly');
   const [invoiceSearch, setInvoiceSearch] = useState<string>('');
   const [invoiceFilter, setInvoiceFilter] = useState<InvoiceFilter>('all');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyingId, setCopyingId] = useState<string | null>(null);
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const [checkoutSuccessBanner, setCheckoutSuccessBanner] = useState<boolean>(false);
   const [subscribingKey, setSubscribingKey] = useState<string | null>(null);
@@ -153,6 +163,16 @@ export default function FounderDashboard() {
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   // 0. Handle URL Query Params (?tab=pricing&checkout=success)
   useEffect(() => {
@@ -174,39 +194,47 @@ export default function FounderDashboard() {
     }
   }, []);
 
-  // 1. Initial Session Handshake
+  // 1. Session Handshake
   useEffect(() => {
     if (!isSupabaseConfigured) {
       setAuthLoading(false);
       return;
     }
 
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      setSession(session);
+    let active = true;
+
+    supabase.auth.getSession().then(({ data: { session: initialSession } }) => {
+      if (!active) return;
+      setSession(initialSession);
       setAuthLoading(false);
     });
 
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (!active) return;
       setSession(nextSession);
       setAuthLoading(false);
     });
 
-    return () => subscription.unsubscribe();
-  }, [isSupabaseConfigured]);
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [isSupabaseConfigured, supabase]);
 
-  // 2. Fetch Workspace Settings (/api/settings) & Dunning Cases
+  // 2. Fetch Workspace Settings & Dunning Cases
   const fetchWorkspaceData = useCallback(
     async (userId: string, accessToken?: string | null) => {
+      const requestId = ++fetchSeqRef.current;
       setDataLoading(true);
+
       try {
         let resolvedTenant: WorkspaceTenant | null = null;
         const {
           data: { session: liveSession },
         } = await supabase.auth.getSession();
-        const resolvedToken =
-          accessToken ?? liveSession?.access_token ?? session?.access_token ?? null;
+        const resolvedToken = accessToken ?? liveSession?.access_token ?? null;
 
         const settingsRes = await fetch('/api/settings', {
           method: 'GET',
@@ -216,6 +244,8 @@ export default function FounderDashboard() {
             ? { Authorization: `Bearer ${resolvedToken}` }
             : undefined,
         });
+
+        if (!mountedRef.current || requestId !== fetchSeqRef.current) return;
 
         if (settingsRes.ok) {
           const settingsJson = (await settingsRes.json()) as {
@@ -228,7 +258,7 @@ export default function FounderDashboard() {
             setGatewayConnections(settingsJson.connections ?? {});
             setWorkspaceForm({
               businessName: settingsJson.tenant.name || '',
-              defaultCurrency: (settingsJson.tenant.default_currency || 'ZAR').toUpperCase(),
+              defaultCurrency: normalizeCurrencyCode(settingsJson.tenant.default_currency),
               payoutEmail: settingsJson.tenant.payout_email || '',
             });
           }
@@ -241,6 +271,8 @@ export default function FounderDashboard() {
             .eq('user_id', userId)
             .limit(1)
             .maybeSingle();
+
+          if (!mountedRef.current || requestId !== fetchSeqRef.current) return;
 
           const tenantLookupId = membership?.tenant_id ?? null;
 
@@ -256,15 +288,15 @@ export default function FounderDashboard() {
                 .eq('user_id', userId)
                 .maybeSingle();
 
+          if (!mountedRef.current || requestId !== fetchSeqRef.current) return;
+
           if (tenantRow) {
             resolvedTenant = {
               id: tenantRow.id,
               name: tenantRow.name || tenantRow.business_name || 'Workspace',
-              default_currency: (
-                tenantRow.default_currency ||
-                tenantRow.currency ||
-                'ZAR'
-              ).toUpperCase(),
+              default_currency: normalizeCurrencyCode(
+                tenantRow.default_currency || tenantRow.currency
+              ),
               payout_email: tenantRow.payout_email ?? tenantRow.payoneer_email ?? null,
             };
             setTenant(resolvedTenant);
@@ -277,14 +309,51 @@ export default function FounderDashboard() {
         }
 
         if (resolvedTenant?.id) {
-          const { data: caseRows, error: casesErr } = await supabase
-            .from('dunning_cases')
-            .select('*')
-            .eq('tenant_id', resolvedTenant.id)
-            .order('created_at', { ascending: false });
+          const [{ data: caseRows, error: casesErr }, { data: invoiceRows }] =
+            await Promise.all([
+              supabase
+                .from('dunning_cases')
+                .select('*')
+                .eq('tenant_id', resolvedTenant.id)
+                .order('created_at', { ascending: false }),
+              supabase
+                .from('failed_invoices')
+                .select('id, paystack_invoice_code, customer_email, recovery_token, token_expires_at')
+                .eq('tenant_id', resolvedTenant.id)
+                .order('created_at', { ascending: false }),
+            ]);
+
+          if (!mountedRef.current || requestId !== fetchSeqRef.current) return;
+
+          const tokenByInvoiceCode = new Map<string, string>();
+          const tokenByEmail = new Map<string, string>();
+
+          for (const inv of invoiceRows ?? []) {
+            if (!inv.recovery_token) continue;
+            if (inv.paystack_invoice_code && !tokenByInvoiceCode.has(inv.paystack_invoice_code)) {
+              tokenByInvoiceCode.set(inv.paystack_invoice_code, inv.recovery_token);
+            }
+            const normalizedEmail = (inv.customer_email || '').trim().toLowerCase();
+            if (normalizedEmail && !tokenByEmail.has(normalizedEmail)) {
+              tokenByEmail.set(normalizedEmail, inv.recovery_token);
+            }
+          }
 
           if (!casesErr && caseRows) {
-            setCases(caseRows as DunningCaseRow[]);
+            const enrichedCases: DunningCaseRow[] = (caseRows as DunningCaseRow[]).map((c) => {
+              const matchedToken =
+                c.recovery_token ||
+                (c.external_invoice_id ? tokenByInvoiceCode.get(c.external_invoice_id) : null) ||
+                (c.customer_email
+                  ? tokenByEmail.get(c.customer_email.trim().toLowerCase())
+                  : null) ||
+                null;
+              return {
+                ...c,
+                recovery_token: matchedToken,
+              };
+            });
+            setCases(enrichedCases);
           } else {
             const { data: legacyInvoices, error: legacyErr } = await supabase
               .from('failed_invoices')
@@ -293,12 +362,12 @@ export default function FounderDashboard() {
               .order('created_at', { ascending: false });
 
             if (legacyErr) throw legacyErr;
+            if (!mountedRef.current || requestId !== fetchSeqRef.current) return;
 
             const mappedCases: DunningCaseRow[] = (legacyInvoices || []).map((inv) => {
               const majorAmount = Number(inv.amount || 0);
-              const minorUnits = ZERO_DECIMAL_CURRENCIES.has(
-                (inv.currency || 'ZAR').toUpperCase()
-              )
+              const code = normalizeCurrencyCode(inv.currency, resolvedTenant!.default_currency);
+              const minorUnits = ZERO_DECIMAL_CURRENCIES.has(code)
                 ? Math.round(majorAmount)
                 : Math.round(majorAmount * 100);
 
@@ -314,7 +383,7 @@ export default function FounderDashboard() {
                 customer_name: inv.customer_name,
                 amount_minor: minorUnits,
                 recovered_amount_minor: inv.status === 'recovered' ? minorUnits : 0,
-                currency: inv.currency || resolvedTenant!.default_currency,
+                currency: code,
                 status: inv.status,
                 failure_code: 'payment_failed',
                 failure_reason: null,
@@ -329,17 +398,25 @@ export default function FounderDashboard() {
           }
         }
       } catch (err: unknown) {
-        console.error('Error fetching dashboard data:', err);
+        if (mountedRef.current && requestId === fetchSeqRef.current) {
+          console.error('Error fetching dashboard data:', err);
+        }
       } finally {
-        setDataLoading(false);
+        if (mountedRef.current && requestId === fetchSeqRef.current) {
+          setDataLoading(false);
+        }
       }
     },
-    [session?.access_token]
+    [supabase]
   );
 
   useEffect(() => {
     if (session?.user?.id) {
-      fetchWorkspaceData(session.user.id, session.access_token);
+      void fetchWorkspaceData(session.user.id, session.access_token);
+    } else {
+      setTenant(null);
+      setGatewayConnections({});
+      setCases([]);
     }
   }, [session, fetchWorkspaceData]);
 
@@ -349,7 +426,7 @@ export default function FounderDashboard() {
     const atRiskByCurrency: Record<string, number> = {};
 
     for (const c of cases) {
-      const code = (c.currency || tenant?.default_currency || 'ZAR').trim().toUpperCase();
+      const code = normalizeCurrencyCode(c.currency, tenant?.default_currency || 'ZAR');
       if (c.status === 'recovered') {
         const minor =
           c.recovered_amount_minor && c.recovered_amount_minor > 0
@@ -392,8 +469,7 @@ export default function FounderDashboard() {
 
   const formatCurrency = useCallback(
     (val: number, cur: string = tenant?.default_currency || 'ZAR') => {
-      const normalized = (cur || 'ZAR').trim().toUpperCase();
-      const safeCode = /^[A-Z]{3}$/.test(normalized) ? normalized : 'ZAR';
+      const safeCode = normalizeCurrencyCode(cur, tenant?.default_currency || 'ZAR');
       try {
         return new Intl.NumberFormat('en-US', {
           style: 'currency',
@@ -478,12 +554,15 @@ export default function FounderDashboard() {
         }
       }
     } finally {
-      setAuthSubmitting(false);
+      if (mountedRef.current) {
+        setAuthSubmitting(false);
+      }
     }
   };
 
   const handleLogout = async () => {
     await supabase.auth.signOut();
+    if (!mountedRef.current) return;
     setTenant(null);
     setGatewayConnections({});
     setCases([]);
@@ -512,7 +591,7 @@ export default function FounderDashboard() {
         },
         body: JSON.stringify({
           businessName: workspaceForm.businessName.trim(),
-          defaultCurrency: (workspaceForm.defaultCurrency || 'ZAR').trim().toUpperCase(),
+          defaultCurrency: normalizeCurrencyCode(workspaceForm.defaultCurrency),
           payoneerEmail: workspaceForm.payoutEmail.trim(),
         }),
       });
@@ -522,16 +601,20 @@ export default function FounderDashboard() {
         throw new Error(data?.error || 'Error saving workspace profile.');
       }
 
+      if (!mountedRef.current) return;
       setWorkspaceNotification({
         type: 'success',
         text: 'Workspace profile saved.',
       });
       await fetchWorkspaceData(session.user.id, token);
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : 'Error saving workspace profile.';
       setWorkspaceNotification({ type: 'error', text: msg });
     } finally {
-      setSavingWorkspace(false);
+      if (mountedRef.current) {
+        setSavingWorkspace(false);
+      }
     }
   };
 
@@ -577,6 +660,7 @@ export default function FounderDashboard() {
 
       window.location.href = data.authorization_url;
     } catch (err: unknown) {
+      if (!mountedRef.current) return;
       const msg = err instanceof Error ? err.message : 'Checkout initialization failed.';
       setActionMessage(msg);
       setSubscribingKey(null);
@@ -598,18 +682,75 @@ export default function FounderDashboard() {
     );
   };
 
-  const copyRecoveryLink = async (dunningCase: DunningCaseRow) => {
-    const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const tokenOrId = dunningCase.recovery_token || dunningCase.id;
-    const url = `${origin}/recover/${tokenOrId}`;
+  const copyRecoveryLink = useCallback(async (dunningCase: DunningCaseRow) => {
+    if (copyingIdsRef.current.has(dunningCase.id)) return;
+    copyingIdsRef.current.add(dunningCase.id);
+    setCopyingId(dunningCase.id);
+    setActionMessage(null);
+
     try {
+      const origin = typeof window !== 'undefined' ? window.location.origin : '';
+      let token = dunningCase.recovery_token?.trim() || '';
+
+      if (!token) {
+        const res = await fetch('/api/recovery-link', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            caseId: dunningCase.id,
+            tenantId: dunningCase.tenant_id,
+          }),
+        });
+
+        const data = (await res.json().catch(() => null)) as {
+          recoveryToken?: string;
+          recoveryUrl?: string;
+          error?: string;
+        } | null;
+
+        if (!res.ok || !data?.recoveryToken) {
+          throw new Error(data?.error || 'Could not generate a recovery token for this case.');
+        }
+
+        token = data.recoveryToken;
+        if (mountedRef.current) {
+          setCases((prev) =>
+            prev.map((row) =>
+              row.id === dunningCase.id ? { ...row, recovery_token: token } : row
+            )
+          );
+        }
+      }
+
+      const url = `${origin}/recover/${token}`;
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard is unavailable in this browser.');
+      }
       await navigator.clipboard.writeText(url);
-      setCopiedId(dunningCase.id);
-      setTimeout(() => setCopiedId(null), 2000);
-    } catch {
-      setActionMessage(`Recovery URL: ${url}`);
+
+      if (mountedRef.current) {
+        setCopiedId(dunningCase.id);
+        if (copyTimerRef.current) {
+          clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) {
+            setCopiedId((current) => (current === dunningCase.id ? null : current));
+          }
+        }, 2000);
+      }
+    } catch (err: unknown) {
+      if (mountedRef.current) {
+        const msg = err instanceof Error ? err.message : 'Could not copy recovery link.';
+        setActionMessage(msg);
+      }
+    } finally {
+      copyingIdsRef.current.delete(dunningCase.id);
+      if (mountedRef.current) {
+        setCopyingId((current) => (current === dunningCase.id ? null : current));
+      }
     }
-  };
+  }, []);
 
   // ==========================================
   // VIEW: AUTH LOADING
@@ -619,7 +760,14 @@ export default function FounderDashboard() {
       <div className="min-h-screen bg-neutral-950 flex items-center justify-center text-neutral-400">
         <div className="flex items-center space-x-2">
           <svg className="animate-spin h-5 w-5 text-neutral-200" fill="none" viewBox="0 0 24 24">
-            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+            <circle
+              className="opacity-25"
+              cx="12"
+              cy="12"
+              r="10"
+              stroke="currentColor"
+              strokeWidth="4"
+            />
             <path
               className="opacity-75"
               fill="currentColor"
@@ -796,7 +944,6 @@ export default function FounderDashboard() {
   // ==========================================
   return (
     <div className="flex min-h-screen flex-col bg-neutral-950 text-neutral-100 antialiased">
-      {/* Top Navigation */}
       <header className="border-b border-neutral-800/80 bg-neutral-950/70 backdrop-blur sticky top-0 z-20">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center space-x-3 min-w-0">
@@ -852,7 +999,7 @@ export default function FounderDashboard() {
 
             <button
               type="button"
-              onClick={handleLogout}
+              onClick={() => void handleLogout()}
               className="text-xs text-neutral-400 hover:text-red-400 transition px-2 py-1"
             >
               Log out
@@ -897,7 +1044,8 @@ export default function FounderDashboard() {
                     Complete Your Workspace Setup
                   </h2>
                   <p className="text-xs text-amber-300/80 mt-0.5">
-                    Configure Paystack, Stripe, or Payoneer gateway credentials in Settings to start logging failed payments.
+                    Configure Paystack, Stripe, or Payoneer gateway credentials in Settings to start
+                    logging failed payments.
                   </p>
                 </div>
                 <button
@@ -910,7 +1058,6 @@ export default function FounderDashboard() {
               </div>
             )}
 
-            {/* KPI Metric Cards */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div className="bg-neutral-900/60 border border-neutral-800 rounded-2xl p-5">
                 <span className="text-xs font-medium text-neutral-400 uppercase tracking-wider">
@@ -949,7 +1096,6 @@ export default function FounderDashboard() {
               </div>
             </div>
 
-            {/* Dunning Cases Ledger */}
             <div className="bg-neutral-900/40 border border-neutral-800 rounded-2xl overflow-hidden">
               <div className="p-5 border-b border-neutral-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
@@ -984,7 +1130,9 @@ export default function FounderDashboard() {
                   {session?.user && (
                     <button
                       type="button"
-                      onClick={() => fetchWorkspaceData(session.user.id, session.access_token)}
+                      onClick={() =>
+                        void fetchWorkspaceData(session.user.id, session.access_token)
+                      }
                       disabled={dataLoading}
                       className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-xs text-neutral-200 transition disabled:opacity-50"
                     >
@@ -1070,10 +1218,15 @@ export default function FounderDashboard() {
                           <td className="py-3.5 px-4 text-right">
                             <button
                               type="button"
-                              onClick={() => copyRecoveryLink(c)}
-                              className="px-2.5 py-1 rounded-md bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-[11px] font-medium transition"
+                              disabled={copyingId === c.id}
+                              onClick={() => void copyRecoveryLink(c)}
+                              className="px-2.5 py-1 rounded-md bg-neutral-800 hover:bg-neutral-700 disabled:opacity-50 text-neutral-300 text-[11px] font-medium transition"
                             >
-                              {copiedId === c.id ? 'Copied!' : 'Copy Link'}
+                              {copiedId === c.id
+                                ? 'Copied!'
+                                : copyingId === c.id
+                                ? 'Preparing...'
+                                : 'Copy Link'}
                             </button>
                           </td>
                         </tr>
@@ -1085,9 +1238,6 @@ export default function FounderDashboard() {
             </div>
           </div>
         ) : activeTab === 'pricing' ? (
-          /* ==========================================
-             PRICING TIERS TAB
-             ========================================== */
           <div className="space-y-6">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
               <div>
@@ -1191,7 +1341,7 @@ export default function FounderDashboard() {
                       <button
                         type="button"
                         disabled={subscribingKey === `${tier.name}-ZAR`}
-                        onClick={() => handlePaystackCheckout(tier, 'ZAR')}
+                        onClick={() => void handlePaystackCheckout(tier, 'ZAR')}
                         className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white rounded-xl text-xs font-semibold transition shadow"
                       >
                         {subscribingKey === `${tier.name}-ZAR`
@@ -1202,7 +1352,7 @@ export default function FounderDashboard() {
                       <button
                         type="button"
                         disabled={subscribingKey === `${tier.name}-USD`}
-                        onClick={() => handlePaystackCheckout(tier, 'USD')}
+                        onClick={() => void handlePaystackCheckout(tier, 'USD')}
                         className="w-full py-2.5 bg-neutral-800 hover:bg-neutral-700 disabled:opacity-60 text-neutral-100 border border-neutral-700 rounded-xl text-xs font-semibold transition"
                       >
                         {subscribingKey === `${tier.name}-USD`
@@ -1226,9 +1376,6 @@ export default function FounderDashboard() {
             </div>
           </div>
         ) : (
-          /* ==========================================
-             SETTINGS TAB: WORKSPACE + MULTI-GATEWAY PANEL
-             ========================================== */
           <div className="max-w-4xl space-y-8">
             <div className="bg-neutral-900/60 border border-neutral-800 rounded-2xl p-6 sm:p-8">
               <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
@@ -1248,10 +1395,14 @@ export default function FounderDashboard() {
               <form onSubmit={handleSaveWorkspaceProfile} className="space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div>
-                    <label className="block text-xs font-medium text-neutral-400 mb-1">
+                    <label
+                      htmlFor="ws-business-name"
+                      className="block text-xs font-medium text-neutral-400 mb-1"
+                    >
                       Business Name
                     </label>
                     <input
+                      id="ws-business-name"
                       type="text"
                       required
                       value={workspaceForm.businessName}
@@ -1264,10 +1415,14 @@ export default function FounderDashboard() {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-neutral-400 mb-1">
+                    <label
+                      htmlFor="ws-default-currency"
+                      className="block text-xs font-medium text-neutral-400 mb-1"
+                    >
                       Default Currency
                     </label>
                     <select
+                      id="ws-default-currency"
                       value={workspaceForm.defaultCurrency}
                       onChange={(e) =>
                         setWorkspaceForm({ ...workspaceForm, defaultCurrency: e.target.value })
@@ -1283,10 +1438,14 @@ export default function FounderDashboard() {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-medium text-neutral-400 mb-1">
+                    <label
+                      htmlFor="ws-payout-email"
+                      className="block text-xs font-medium text-neutral-400 mb-1"
+                    >
                       Payout / Billing Email
                     </label>
                     <input
+                      id="ws-payout-email"
                       type="email"
                       value={workspaceForm.payoutEmail}
                       onChange={(e) =>
@@ -1336,11 +1495,11 @@ export default function FounderDashboard() {
                   tenantId={tenant.id}
                   initialConnections={gatewayConnections}
                   onSaved={async () => {
-                    if (session?.user?.id) {
+                    if (session?.user?.id && mountedRef.current) {
                       const {
                         data: { session: latest },
                       } = await supabase.auth.getSession();
-                      fetchWorkspaceData(
+                      void fetchWorkspaceData(
                         session.user.id,
                         latest?.access_token ?? session.access_token
                       );

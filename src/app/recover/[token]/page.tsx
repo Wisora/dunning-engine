@@ -1,18 +1,13 @@
 'use client';
 
-import React, { useEffect, useState, useTransition, useCallback } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useTransition, useCallback } from 'react';
 import { useParams } from 'next/navigation';
 import { createClient } from '@supabase/supabase-js';
-import { Database, RecoveryStatus } from '@/types/database.types';
+import type { Database, RecoveryStatus } from '@/types/database.types';
 import { SiteFooter } from '@/components/SiteFooter';
 
-const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-
-const supabase =
-  supabaseUrl && supabaseAnonKey
-    ? createClient<Database>(supabaseUrl, supabaseAnonKey)
-    : null;
+const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
+const DEFAULT_SUPPORT_EMAIL = 'contact@wisorainnovations.com';
 
 interface InvoiceDetails {
   invoice_id: string;
@@ -42,9 +37,31 @@ interface PaystackPopupInstance {
   }) => void;
 }
 
+function normalizeCurrency(code: string | null | undefined, fallback = 'ZAR'): string {
+  const normalized = (code || fallback).trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(normalized) ? normalized : fallback;
+}
+
+function toSubunitAmount(amountMajor: number, currency: string): number {
+  const numeric = Number(amountMajor);
+  if (!Number.isFinite(numeric) || numeric <= 0) return 0;
+  const factor = ZERO_DECIMAL_CURRENCIES.has(normalizeCurrency(currency)) ? 1 : 100;
+  return Math.max(1, Math.round(numeric * factor));
+}
+
 export default function PaymentRecoveryPage() {
   const params = useParams();
   const token = typeof params?.token === 'string' ? params.token.trim() : '';
+
+  const mountedRef = useRef(true);
+  const fetchSeqRef = useRef(0);
+
+  const supabase = useMemo(() => {
+    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+    const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
+    if (!supabaseUrl || !supabaseAnonKey) return null;
+    return createClient<Database>(supabaseUrl, supabaseAnonKey);
+  }, []);
 
   const [invoice, setInvoice] = useState<InvoiceDetails | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -53,14 +70,26 @@ export default function PaymentRecoveryPage() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [, startTransition] = useTransition();
 
-  // 1. Fetch Invoice on Mount via Secure RPC
   useEffect(() => {
-    let active = true;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const requestId = ++fetchSeqRef.current;
+
+    setErrorMessage(null);
+    setIsSuccess(false);
 
     if (!token || !supabase) {
+      setInvoice(null);
       setIsLoading(false);
       return;
     }
+
+    setIsLoading(true);
 
     async function fetchInvoice() {
       try {
@@ -68,7 +97,7 @@ export default function PaymentRecoveryPage() {
           token_input: token,
         });
 
-        if (!active) return;
+        if (!mountedRef.current || requestId !== fetchSeqRef.current) return;
 
         if (error || !data || data.length === 0) {
           setInvoice(null);
@@ -81,24 +110,22 @@ export default function PaymentRecoveryPage() {
         }
       } catch (err) {
         console.error('Failed to load invoice details:', err);
-        if (active) setInvoice(null);
+        if (mountedRef.current && requestId === fetchSeqRef.current) {
+          setInvoice(null);
+        }
       } finally {
-        if (active) setIsLoading(false);
+        if (mountedRef.current && requestId === fetchSeqRef.current) {
+          setIsLoading(false);
+        }
       }
     }
 
-    fetchInvoice();
+    void fetchInvoice();
+  }, [token, supabase]);
 
-    return () => {
-      active = false;
-    };
-  }, [token]);
-
-  // 2. Format Currency Safely
   const formatAmount = useCallback((amount: number, currency: string) => {
     const numericAmount = Number(amount) || 0;
-    const normalized = (currency || 'ZAR').trim().toUpperCase();
-    const safeCurrency = /^[A-Z]{3}$/.test(normalized) ? normalized : 'ZAR';
+    const safeCurrency = normalizeCurrency(currency);
 
     try {
       return new Intl.NumberFormat('en-US', {
@@ -110,19 +137,26 @@ export default function PaymentRecoveryPage() {
     }
   }, []);
 
-  // 3. Paystack Inline Checkout Trigger
-  const handlePaystackPayment = async () => {
+  const handlePaystackPayment = useCallback(async () => {
     if (isProcessingPayment) return;
 
     const publicKey = invoice?.paystack_public_key?.trim();
     const customerEmail = invoice?.customer_email?.trim();
 
-    if (!invoice || !publicKey || !customerEmail) {
+    if (!invoice || !publicKey || !customerEmail || !token) {
       setErrorMessage(
         !customerEmail
           ? 'Customer email is missing on this recovery invoice. Please contact support.'
-          : 'Payment gateway is currently unconfigured. Please contact support.'
+          : !publicKey
+          ? 'Payment gateway is currently unconfigured. Please contact support.'
+          : 'Invalid recovery link. Please check your email for a valid link.'
       );
+      return;
+    }
+
+    const subunitAmount = toSubunitAmount(invoice.amount, invoice.currency);
+    if (subunitAmount <= 0) {
+      setErrorMessage('Invoice amount is invalid. Please contact support.');
       return;
     }
 
@@ -133,11 +167,7 @@ export default function PaymentRecoveryPage() {
       const PaystackModule = await import('@paystack/inline-js');
       const PaystackPop = PaystackModule.default as unknown as new () => PaystackPopupInstance;
       const popup = new PaystackPop();
-
-      const subunitAmount = Math.max(1, Math.round(Number(invoice.amount) * 100));
-      const safeCurrency = /^[A-Z]{3}$/.test((invoice.currency || '').trim().toUpperCase())
-        ? invoice.currency.trim().toUpperCase()
-        : 'ZAR';
+      const safeCurrency = normalizeCurrency(invoice.currency);
 
       popup.newTransaction({
         key: publicKey,
@@ -164,12 +194,15 @@ export default function PaymentRecoveryPage() {
               throw new Error(serverError);
             }
 
+            if (!mountedRef.current) return;
             setIsProcessingPayment(false);
             startTransition(() => {
+              if (!mountedRef.current) return;
               setIsSuccess(true);
               setInvoice((prev) => (prev ? { ...prev, status: 'recovered' } : prev));
             });
           } catch (confirmErr: unknown) {
+            if (!mountedRef.current) return;
             const msg = confirmErr instanceof Error ? confirmErr.message : 'Confirmation error';
             setErrorMessage(
               `Payment succeeded (Ref: ${tx.reference}) but failed to sync: ${msg}. Please contact support.`
@@ -178,21 +211,22 @@ export default function PaymentRecoveryPage() {
           }
         },
         onCancel: () => {
-          setIsProcessingPayment(false);
+          if (mountedRef.current) {
+            setIsProcessingPayment(false);
+          }
         },
       });
     } catch (popupErr: unknown) {
       console.error('Paystack initialization error:', popupErr);
-      setErrorMessage(
-        'Could not open payment window. Please try again or disable your popup blocker.'
-      );
-      setIsProcessingPayment(false);
+      if (mountedRef.current) {
+        setErrorMessage(
+          'Could not open payment window. Please try again or disable your popup blocker.'
+        );
+        setIsProcessingPayment(false);
+      }
     }
-  };
+  }, [invoice, isProcessingPayment, token]);
 
-  // ==========================================
-  // STATE 1: LOADING SKELETON
-  // ==========================================
   if (isLoading) {
     return (
       <div className="flex min-h-screen w-full flex-col bg-neutral-950 text-neutral-100">
@@ -218,21 +252,22 @@ export default function PaymentRecoveryPage() {
     );
   }
 
-  // ==========================================
-  // STATE 2: PAYMENT ALREADY RECOVERED / SUCCESS CONFIRMATION
-  // ==========================================
-  if (invoice && (isSuccess || invoice.status === 'recovered')) {
-    const supportHref = invoice.support_email
-      ? `mailto:${invoice.support_email}`
-      : 'mailto:contact@wisorainnovations.com';
+  const resolvedSupportEmail = invoice?.support_email?.trim() || DEFAULT_SUPPORT_EMAIL;
+  const supportHref = `mailto:${resolvedSupportEmail}`;
 
+  if (invoice && (isSuccess || invoice.status === 'recovered')) {
     return (
       <div className="flex min-h-screen w-full flex-col bg-neutral-950 text-neutral-100">
         <main className="flex flex-1 items-center justify-center p-4">
           <div className="w-full max-w-md bg-neutral-900 border border-neutral-800 rounded-2xl p-6 sm:p-8 shadow-2xl text-center">
             <div className="w-14 h-14 bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 rounded-2xl mx-auto flex items-center justify-center mb-5">
               <svg className="w-7 h-7" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7" />
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth="2.5"
+                  d="M5 13l4 4L19 7"
+                />
               </svg>
             </div>
             <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 mb-3">
@@ -276,9 +311,6 @@ export default function PaymentRecoveryPage() {
     );
   }
 
-  // ==========================================
-  // STATE 3: EXPIRED OR INVALID TOKEN
-  // ==========================================
   if (!invoice || invoice.is_expired) {
     return (
       <div className="flex min-h-screen w-full flex-col bg-neutral-950 text-neutral-100">
@@ -304,7 +336,7 @@ export default function PaymentRecoveryPage() {
             </p>
             {invoice?.support_email ? (
               <a
-                href={`mailto:${invoice.support_email}`}
+                href={supportHref}
                 className="inline-flex items-center justify-center w-full px-5 py-3 rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-sm font-medium transition"
               >
                 Contact {invoice.business_name || 'Support'}
@@ -321,19 +353,12 @@ export default function PaymentRecoveryPage() {
     );
   }
 
-  // ==========================================
-  // STATE 4: ACTIVE RECOVERY / PAYSTACK INLINE FORM
-  // ==========================================
   const initials = (invoice.business_name || 'DE').slice(0, 2).toUpperCase();
-  const supportHref = invoice.support_email
-    ? `mailto:${invoice.support_email}`
-    : 'mailto:contact@wisorainnovations.com';
 
   return (
     <div className="flex min-h-screen w-full flex-col bg-neutral-950 text-neutral-100">
       <main className="flex flex-1 items-center justify-center p-4">
         <div className="w-full max-w-md bg-neutral-900 border border-neutral-800 rounded-2xl p-6 sm:p-8 shadow-2xl">
-          {/* Merchant Header */}
           <div className="flex items-center justify-between pb-6 border-b border-neutral-800 mb-6 gap-3">
             <div className="flex items-center space-x-3 min-w-0">
               <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-500 to-violet-500 flex items-center justify-center text-white font-bold text-sm shadow-md shrink-0">
@@ -351,7 +376,6 @@ export default function PaymentRecoveryPage() {
             </span>
           </div>
 
-          {/* Amount Due Card */}
           <div className="bg-neutral-950 border border-neutral-800/80 rounded-xl p-5 mb-6 text-center">
             <span className="text-xs uppercase tracking-wider text-neutral-500 font-medium">
               Outstanding Balance
@@ -364,9 +388,11 @@ export default function PaymentRecoveryPage() {
             </p>
           </div>
 
-          {/* Error Alert Box */}
           {errorMessage && (
-            <div className="mb-6 p-3.5 rounded-xl bg-red-500/10 border border-red-500/20 text-red-300 text-xs flex items-start space-x-2">
+            <div
+              role="alert"
+              className="mb-6 p-3.5 rounded-xl bg-red-500/10 border border-red-500/20 text-red-300 text-xs flex items-start space-x-2"
+            >
               <svg
                 className="w-4 h-4 shrink-0 mt-0.5 text-red-400"
                 fill="none"
@@ -384,10 +410,9 @@ export default function PaymentRecoveryPage() {
             </div>
           )}
 
-          {/* Paystack Inline Action Button */}
           <button
             type="button"
-            onClick={handlePaystackPayment}
+            onClick={() => void handlePaystackPayment()}
             disabled={isProcessingPayment}
             className="w-full relative group overflow-hidden bg-white hover:bg-neutral-200 active:scale-[0.99] disabled:opacity-60 disabled:hover:bg-white text-neutral-950 font-semibold py-3.5 px-6 rounded-xl transition duration-150 shadow-lg flex items-center justify-center space-x-2 text-sm"
           >
@@ -434,7 +459,6 @@ export default function PaymentRecoveryPage() {
             )}
           </button>
 
-          {/* Security & Support Guarantee */}
           <div className="mt-6 pt-5 border-t border-neutral-800 text-center space-y-2">
             <div className="flex items-center justify-center space-x-1.5 text-[11px] text-neutral-400">
               <svg
@@ -458,7 +482,7 @@ export default function PaymentRecoveryPage() {
                 href={supportHref}
                 className="text-neutral-400 hover:text-white underline transition"
               >
-                {invoice.support_email || 'contact@wisorainnovations.com'}
+                {resolvedSupportEmail}
               </a>
             </p>
           </div>

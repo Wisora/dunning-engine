@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { normalizeFailureReason } from '@/lib/dunning/failure-reasons';
 import { ingestPaymentFailure } from '@/lib/dunning/ingest-failure';
-import type { Database } from '@/types/database.types';
+import type { Database, Json } from '@/types/database.types';
 import type {
   GatewayMode,
   NormalizedPaymentFailureEvent,
@@ -34,8 +34,8 @@ const FAILURE_STATUSES = new Set([
 const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
 
 function getServiceRoleClient() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
   if (!url || !serviceKey) return null;
 
   return createClient<Database>(url, serviceKey, {
@@ -133,11 +133,10 @@ function resolveTenantId(
 }
 
 async function resolvePayoneerSecret(
+  supabase: ReturnType<typeof getServiceRoleClient>,
   tenantId: string,
   mode: GatewayMode
 ): Promise<{ webhookSecret: string | null; disabled: boolean }> {
-  const supabase = getServiceRoleClient();
-
   if (supabase) {
     const { data: conn } = await supabase
       .from('tenant_gateway_connections')
@@ -198,15 +197,17 @@ function mapPayoneerFailureToNormalizedEvent(
   rawBody: string,
   tenantId: string,
   mode: GatewayMode
-): NormalizedPaymentFailureEvent | null {
+): { event: NormalizedPaymentFailureEvent; rawEventType: string } | null {
   const dataObj =
     typeof payload.data === 'object' && payload.data !== null
       ? (payload.data as Record<string, unknown>)
       : payload;
 
-  const eventType = String(
-    payload.event_type ?? payload.type ?? payload.event ?? ''
-  ).toLowerCase();
+  const rawEventType = String(
+    payload.event_type ?? payload.type ?? payload.event ?? 'payoneer.payment_failed'
+  ).trim();
+  const eventTypeLower = rawEventType.toLowerCase();
+
   const status = String(
     dataObj.status ??
       dataObj.transaction_status ??
@@ -216,9 +217,9 @@ function mapPayoneerFailureToNormalizedEvent(
   ).toLowerCase();
 
   const isFailureEvent =
-    eventType.includes('fail') ||
-    eventType.includes('decline') ||
-    eventType.includes('reject') ||
+    eventTypeLower.includes('fail') ||
+    eventTypeLower.includes('decline') ||
+    eventTypeLower.includes('reject') ||
     FAILURE_STATUSES.has(status);
 
   if (!isFailureEvent) {
@@ -253,7 +254,7 @@ function mapPayoneerFailureToNormalizedEvent(
       payload.id ??
       dataObj.event_id ??
       (externalReference
-        ? `${eventType || 'event'}:${externalReference}:${status || 'failed'}`
+        ? `${eventTypeLower || 'event'}:${externalReference}:${status || 'failed'}`
         : `payoneer:${fallbackDigest}`)
   );
 
@@ -325,22 +326,25 @@ function mapPayoneerFailureToNormalizedEvent(
   );
 
   return {
-    tenantId,
-    provider: 'payoneer',
-    mode,
-    externalEventId,
-    externalReference: resolvedReference,
-    customerEmail,
-    customerName,
-    customerExternalId,
-    amountMinor,
-    currency,
-    rawFailureCode,
-    rawFailureMessage,
-    normalizedReason,
-    occurredAt,
-    rawPayload: payload,
-  } as NormalizedPaymentFailureEvent;
+    rawEventType,
+    event: {
+      tenantId,
+      provider: 'payoneer',
+      mode,
+      externalEventId,
+      externalReference: resolvedReference,
+      customerEmail,
+      customerName,
+      customerExternalId,
+      amountMinor,
+      currency,
+      rawFailureCode,
+      rawFailureMessage,
+      normalizedReason,
+      occurredAt,
+      rawPayload: payload,
+    },
+  };
 }
 
 export async function POST(req: Request) {
@@ -367,8 +371,20 @@ export async function POST(req: Request) {
     );
   }
 
+  const supabase = getServiceRoleClient();
+  if (!supabase) {
+    return NextResponse.json(
+      { error: 'Server database configuration is missing' },
+      { status: 500 }
+    );
+  }
+
   const mode = resolveMode(payload, dataObj, req);
-  const { webhookSecret, disabled } = await resolvePayoneerSecret(tenantId, mode);
+  const { webhookSecret, disabled } = await resolvePayoneerSecret(
+    supabase,
+    tenantId,
+    mode
+  );
 
   if (disabled) {
     return NextResponse.json(
@@ -389,22 +405,69 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Invalid Payoneer signature' }, { status: 401 });
   }
 
-  const normalizedEvent = mapPayoneerFailureToNormalizedEvent(
+  const mapped = mapPayoneerFailureToNormalizedEvent(
     payload,
     rawBody,
     tenantId,
     mode
   );
 
-  if (!normalizedEvent) {
+  if (!mapped) {
     return NextResponse.json({ received: true, ignored: true });
   }
 
+  const { event: normalizedEvent, rawEventType } = mapped;
+
   try {
-    const dunningCase = await ingestPaymentFailure(normalizedEvent);
+    const { data: existingEvent } = await supabase
+      .from('webhook_events')
+      .select('id')
+      .eq('tenant_id', tenantId)
+      .eq('provider', 'payoneer')
+      .eq('mode', mode)
+      .eq('external_event_id', normalizedEvent.externalEventId)
+      .maybeSingle();
+
+    if (existingEvent) {
+      return NextResponse.json({
+        received: true,
+        duplicate: true,
+        webhookEventId: existingEvent.id,
+      });
+    }
+
+    const { data: recordedEvent, error: webhookInsertError } = await supabase
+      .from('webhook_events')
+      .insert({
+        tenant_id: tenantId,
+        provider: 'payoneer',
+        mode,
+        event_type: rawEventType,
+        external_event_id: normalizedEvent.externalEventId,
+        payload: payload as Json,
+        created_at: new Date().toISOString(),
+      })
+      .select('id')
+      .single();
+
+    if (webhookInsertError) {
+      console.error('Failed to record Payoneer webhook event:', webhookInsertError.message);
+    }
+
+    const ingestion = await ingestPaymentFailure(supabase, {
+      tenantId,
+      provider: 'payoneer',
+      mode,
+      failure: normalizedEvent,
+      webhookEventId: recordedEvent?.id ?? null,
+    });
+
     return NextResponse.json({
       received: true,
-      caseId: dunningCase?.id ?? null,
+      webhookEventId: recordedEvent?.id ?? null,
+      caseId: ingestion.caseId,
+      failedInvoiceId: ingestion.failedInvoiceId,
+      recoveryToken: ingestion.recoveryToken,
     });
   } catch (err) {
     const message =

@@ -1,18 +1,52 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
-import { Database } from '@/types/database.types';
+import type { Database, Json } from '@/types/database.types';
+import type { GatewayMode } from '@/lib/dunning/types';
 
-const supabaseAdmin = createClient<Database>(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!,
-  {
-    auth: { persistSession: false, autoRefreshToken: false },
+export const runtime = 'nodejs';
+
+const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
+
+function getServiceRoleClient() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  if (!url || !serviceKey) {
+    return null;
   }
-);
+
+  return createClient<Database>(url, serviceKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+function majorToMinor(amountMajor: number, currency: string): number {
+  const code = (currency || 'ZAR').trim().toUpperCase();
+  const factor = ZERO_DECIMAL_CURRENCIES.has(code) ? 1 : 100;
+  return Math.max(0, Math.round(Number(amountMajor || 0) * factor));
+}
+
+function extractModeFromMetadata(metadata: Json): GatewayMode | null {
+  if (typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)) {
+    const rawMode = (metadata as Record<string, unknown>).mode;
+    if (typeof rawMode === 'string') {
+      const normalized = rawMode.trim().toLowerCase();
+      if (normalized === 'live' || normalized === 'test') {
+        return normalized;
+      }
+    }
+  }
+  return null;
+}
 
 export async function POST(req: NextRequest) {
   try {
-    const { token, reference } = await req.json();
+    const body = (await req.json().catch(() => null)) as {
+      token?: unknown;
+      reference?: unknown;
+    } | null;
+
+    const token = typeof body?.token === 'string' ? body.token.trim() : '';
+    const reference = typeof body?.reference === 'string' ? body.reference.trim() : '';
 
     if (!token || !reference) {
       return NextResponse.json(
@@ -21,14 +55,28 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 1. Fetch the failed invoice matching the secure token
+    const supabaseAdmin = getServiceRoleClient();
+    if (!supabaseAdmin) {
+      return NextResponse.json(
+        { error: 'Server database configuration is missing' },
+        { status: 500 }
+      );
+    }
+
+    // 1. Fetch the failed invoice matching the recovery token
     const { data: invoice, error: invoiceError } = await supabaseAdmin
       .from('failed_invoices')
-      .select('*, tenants!inner(paystack_secret_key, business_name)')
+      .select(
+        'id, tenant_id, customer_email, amount, currency, status, token_expires_at, paystack_invoice_code, paystack_transaction_reference, metadata'
+      )
       .eq('recovery_token', token)
-      .single();
+      .maybeSingle();
 
-    if (invoiceError || !invoice) {
+    if (invoiceError) {
+      return NextResponse.json({ error: invoiceError.message }, { status: 500 });
+    }
+
+    if (!invoice) {
       return NextResponse.json(
         { error: 'Invalid or non-existent recovery token' },
         { status: 404 }
@@ -37,44 +85,123 @@ export async function POST(req: NextRequest) {
 
     if (invoice.status === 'recovered') {
       return NextResponse.json(
-        { success: true, message: 'Invoice already recovered' },
+        {
+          success: true,
+          alreadyRecovered: true,
+          message: 'Invoice already recovered',
+          reference: invoice.paystack_transaction_reference ?? reference,
+        },
         { status: 200 }
       );
     }
 
-    // 2. Verify payment directly with Paystack API
-    const paystackSecretKey =
-      (invoice.tenants as { paystack_secret_key?: string } | null)?.paystack_secret_key || process.env.PAYSTACK_SECRET_KEY;
-
-    if (paystackSecretKey) {
-      const verifyRes = await fetch(
-        `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
-        {
-          headers: {
-            Authorization: `Bearer ${paystackSecretKey}`,
-            'Content-Type': 'application/json',
-          },
-        }
+    if (invoice.token_expires_at && Date.parse(invoice.token_expires_at) <= Date.now()) {
+      return NextResponse.json(
+        { error: 'Recovery link has expired' },
+        { status: 410 }
       );
-
-      const verifyData = await verifyRes.json();
-
-      if (!verifyRes.ok || verifyData.data?.status !== 'success') {
-        return NextResponse.json(
-          { error: 'Payment verification failed at Paystack gateway' },
-          { status: 402 }
-        );
-      }
     }
 
-    // 3. Update invoice status to 'recovered'
+    // 2. Resolve Paystack secret key (gateway connection -> tenant -> env)
+    const preferredMode = extractModeFromMetadata(invoice.metadata);
+    let gwQuery = supabaseAdmin
+      .from('tenant_gateway_connections')
+      .select('secret_key, mode, status')
+      .eq('tenant_id', invoice.tenant_id)
+      .eq('provider', 'paystack')
+      .neq('status', 'disabled');
+
+    if (preferredMode) {
+      gwQuery = gwQuery.eq('mode', preferredMode);
+    }
+
+    const { data: gwRows } = await gwQuery;
+    const gwSecret =
+      gwRows?.find((row) => row.secret_key?.trim())?.secret_key?.trim() || null;
+
+    const { data: tenantRow } = await supabaseAdmin
+      .from('tenants')
+      .select('paystack_secret_key')
+      .eq('id', invoice.tenant_id)
+      .maybeSingle();
+
+    const paystackSecretKey =
+      gwSecret ||
+      tenantRow?.paystack_secret_key?.trim() ||
+      process.env.PAYSTACK_SECRET_KEY?.trim() ||
+      null;
+
+    if (!paystackSecretKey) {
+      return NextResponse.json(
+        { error: 'Paystack secret key is not configured for this workspace' },
+        { status: 400 }
+      );
+    }
+
+    // 3. Verify transaction directly with Paystack API
+    const verifyRes = await fetch(
+      `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${paystackSecretKey}`,
+          'Content-Type': 'application/json',
+        },
+        cache: 'no-store',
+      }
+    );
+
+    const verifyJson = (await verifyRes.json().catch(() => null)) as {
+      status?: boolean;
+      data?: {
+        status?: string;
+        amount?: number;
+        currency?: string;
+        reference?: string;
+      };
+    } | null;
+
+    const txData = verifyJson?.data;
+    if (!verifyRes.ok || !verifyJson?.status || txData?.status !== 'success') {
+      return NextResponse.json(
+        { error: 'Payment verification failed at Paystack gateway' },
+        { status: 402 }
+      );
+    }
+
+    const expectedCurrency = (invoice.currency || 'ZAR').trim().toUpperCase();
+    const paidCurrency = (txData.currency || '').trim().toUpperCase();
+    if (paidCurrency && paidCurrency !== expectedCurrency) {
+      return NextResponse.json(
+        {
+          error: `Payment currency mismatch (expected ${expectedCurrency}, got ${paidCurrency})`,
+        },
+        { status: 409 }
+      );
+    }
+
+    const expectedMinor = majorToMinor(Number(invoice.amount || 0), expectedCurrency);
+    const paidMinor =
+      typeof txData.amount === 'number' && Number.isFinite(txData.amount)
+        ? Math.round(txData.amount)
+        : expectedMinor;
+
+    if (expectedMinor > 0 && paidMinor < expectedMinor) {
+      return NextResponse.json(
+        { error: 'Verified payment amount is less than the invoice balance due' },
+        { status: 409 }
+      );
+    }
+
+    // 4. Update failed_invoices to 'recovered'
     const nowIso = new Date().toISOString();
     const { error: updateError } = await supabaseAdmin
       .from('failed_invoices')
       .update({
         status: 'recovered',
         recovered_at: nowIso,
-        paystack_transaction_reference: reference,
+        updated_at: nowIso,
+        paystack_transaction_reference: txData.reference?.trim() || reference,
       })
       .eq('id', invoice.id);
 
@@ -82,17 +209,53 @@ export async function POST(req: NextRequest) {
       throw new Error(`Failed to update invoice: ${updateError.message}`);
     }
 
-    // 4. Log audit record
-    await supabaseAdmin.from('recovery_logs').insert({
+    // 5. Synchronize matching dunning_cases row so dashboard metrics stay accurate
+    if (invoice.paystack_invoice_code) {
+      const { error: caseUpdateError } = await supabaseAdmin
+        .from('dunning_cases')
+        .update({
+          status: 'recovered',
+          recovered_amount_minor: paidMinor,
+          recovered_at: nowIso,
+          updated_at: nowIso,
+        })
+        .eq('tenant_id', invoice.tenant_id)
+        .eq('external_invoice_id', invoice.paystack_invoice_code)
+        .neq('status', 'recovered');
+
+      if (caseUpdateError) {
+        console.error('Failed to sync dunning_cases recovery:', caseUpdateError.message);
+      }
+    }
+
+    // 6. Write audit entry to recovery_logs
+    const logPayload: Json = {
+      reference,
+      verifiedReference: txData.reference ?? reference,
+      token,
+      amountMinor: paidMinor,
+      currency: expectedCurrency,
+      timestamp: nowIso,
+    };
+
+    const { error: logError } = await supabaseAdmin.from('recovery_logs').insert({
       tenant_id: invoice.tenant_id,
       failed_invoice_id: invoice.id,
       event_type: 'payment_recovered',
       status: 'success',
       message: `Invoice recovered via customer recovery page (Ref: ${reference})`,
-      payload: { reference, token, timestamp: nowIso },
+      payload: logPayload,
     });
 
-    return NextResponse.json({ success: true, recovered_at: nowIso });
+    if (logError) {
+      console.error('Failed to write recovery_logs entry:', logError.message);
+    }
+
+    return NextResponse.json({
+      success: true,
+      recovered_at: nowIso,
+      reference: txData.reference?.trim() || reference,
+    });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Server error';
     return NextResponse.json({ error: message }, { status: 500 });

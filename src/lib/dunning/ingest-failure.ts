@@ -1,177 +1,292 @@
 import crypto from 'node:crypto';
-import { createClient } from '@supabase/supabase-js';
-import type { Database } from '@/types/database.types';
-import type { NormalizedPaymentFailureEvent } from './types';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import type { Database, Json, RecoveryEventType } from '@/types/database.types';
+import type { GatewayMode, NormalizedPaymentFailureEvent } from '@/lib/dunning/types';
 
-function getServiceRoleClient() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
-  if (!url || !serviceKey) {
-    throw new Error('Missing Supabase URL or service role key');
-  }
-
-  return createClient<Database>(url, serviceKey, {
-    auth: { persistSession: false, autoRefreshToken: false },
-  });
+export interface IngestPaymentFailureInput {
+  tenantId: string;
+  provider: 'paystack' | 'stripe' | 'payoneer';
+  mode: GatewayMode;
+  failure: NormalizedPaymentFailureEvent;
+  webhookEventId?: string | null;
+  tokenTtlDays?: number;
 }
 
-function resolveWebhookEventType(rawPayload: unknown): string {
-  if (typeof rawPayload === 'object' && rawPayload !== null && !Array.isArray(rawPayload)) {
-    const obj = rawPayload as Record<string, unknown>;
-    const candidate = obj.event ?? obj.event_type ?? obj.type;
-    if (typeof candidate === 'string' && candidate.trim()) {
-      return candidate.trim();
+export interface IngestPaymentFailureResult {
+  caseId: string;
+  failedInvoiceId: string | null;
+  recoveryToken: string | null;
+}
+
+function readOptionalString(record: Record<string, unknown>, keys: string[]): string | null {
+  for (const key of keys) {
+    const val = record[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
     }
   }
-  return 'payment.failed';
-}
-
-async function findCaseByInvoice(
-  supabase: ReturnType<typeof getServiceRoleClient>,
-  event: NormalizedPaymentFailureEvent
-) {
-  const { data, error } = await supabase
-    .from('dunning_cases')
-    .select('id, attempt_count, customer_name')
-    .eq('tenant_id', event.tenantId)
-    .eq('provider', event.provider)
-    .eq('mode', event.mode)
-    .eq('external_invoice_id', event.externalReference)
-    .maybeSingle();
-
-  if (error) {
-    throw new Error(`dunning_cases lookup failed: ${error.message}`);
-  }
-
-  return data;
+  return null;
 }
 
 export async function ingestPaymentFailure(
-  event: NormalizedPaymentFailureEvent
-): Promise<{ id: string } | null> {
-  const supabase = getServiceRoleClient();
-  const nowIso = new Date().toISOString();
-  const customerName = event.customerName?.trim() || null;
-  const customerEmail = event.customerEmail?.trim() || null;
-  const webhookEventType = resolveWebhookEventType(event.rawPayload);
+  supabase: SupabaseClient<Database>,
+  input: IngestPaymentFailureInput
+): Promise<IngestPaymentFailureResult> {
+  const { tenantId, provider, mode, failure, webhookEventId = null, tokenTtlDays = 7 } = input;
+  const rawFailure = failure as unknown as Record<string, unknown>;
 
-  // 1. Record raw webhook event for idempotency
-  const { data: existingEvent, error: existingEventError } = await supabase
-    .from('webhook_events')
-    .select('id')
-    .eq('tenant_id', event.tenantId)
-    .eq('provider', event.provider)
-    .eq('external_event_id', event.externalEventId)
-    .maybeSingle();
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const tokenExpiresAt = new Date(
+    now.getTime() + Math.max(1, tokenTtlDays) * 24 * 60 * 60 * 1000
+  ).toISOString();
 
-  if (existingEventError) {
-    throw new Error(`webhook_events lookup failed: ${existingEventError.message}`);
-  }
+  const amountMinor = Math.max(0, Math.round(Number(failure.amountMinor ?? 0) || 0));
+  const amountMajor = Number((amountMinor / 100).toFixed(2));
+  const currency = (failure.currency || 'USD').trim().toUpperCase();
+  const customerEmail =
+    (failure.customerEmail || '').trim().toLowerCase() || 'unknown@example.com';
+  const customerName = readOptionalString(rawFailure, ['customerName', 'customer_name']);
 
-  if (existingEvent?.id) {
-    const existingCase = await findCaseByInvoice(supabase, event);
-    return existingCase ? { id: existingCase.id } : null;
-  }
-
-  const { data: insertedEvent, error: eventError } = await supabase
-    .from('webhook_events')
-    .insert({
-      tenant_id: event.tenantId,
-      provider: event.provider,
-      mode: event.mode,
-      event_type: webhookEventType,
-      external_event_id: event.externalEventId,
-      payload:
-        event.rawPayload as Database['public']['Tables']['webhook_events']['Insert']['payload'],
-    })
-    .select('id')
-    .single();
-
-  if (eventError) {
-    if (eventError.code === '23505') {
-      const existingCase = await findCaseByInvoice(supabase, event);
-      return existingCase ? { id: existingCase.id } : null;
-    }
-    throw new Error(`webhook_events insert failed: ${eventError.message}`);
-  }
-
-  const insertedEventId = insertedEvent?.id ?? null;
-
-  // 2. Check if an existing dunning case already exists for this reference
-  const existingCase = await findCaseByInvoice(supabase, event);
-
-  const nextRetryAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-  const graceExpiresAt = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000).toISOString();
+  const externalInvoiceId = readOptionalString(rawFailure, [
+    'externalInvoiceId',
+    'invoiceId',
+    'reference',
+    'external_invoice_id',
+  ]);
+  const externalCustomerId = readOptionalString(rawFailure, [
+    'externalCustomerId',
+    'customerId',
+    'customerCode',
+    'external_customer_id',
+  ]);
+  const externalSubscriptionId = readOptionalString(rawFailure, [
+    'externalSubscriptionId',
+    'subscriptionId',
+    'subscriptionCode',
+    'external_subscription_id',
+  ]);
+  const failureCode = readOptionalString(rawFailure, [
+    'rawFailureCode',
+    'failureCode',
+    'failure_code',
+  ]);
   const failureReason =
-    event.rawFailureMessage ?? event.rawFailureCode ?? event.normalizedReason;
+    readOptionalString(rawFailure, [
+      'failureReason',
+      'failureMessage',
+      'reason',
+      'message',
+      'failure_reason',
+    ]) || 'Payment failed';
 
-  if (existingCase?.id) {
-    const updatePayload: Database['public']['Tables']['dunning_cases']['Update'] = {
-      status: 'retrying',
-      customer_name: customerName ?? existingCase.customer_name ?? null,
-      amount_minor: event.amountMinor,
-      currency: event.currency,
-      failure_code: event.normalizedReason,
-      failure_reason: failureReason,
-      attempt_count: (existingCase.attempt_count ?? 1) + 1,
-      next_retry_at: nextRetryAt,
-      last_event_id: insertedEventId,
-      updated_at: nowIso,
-    };
+  // 1. Find existing dunning case if externalInvoiceId is present
+  let existingCase: { id: string; attempt_count: number } | null = null;
 
-    if (customerEmail) {
-      updatePayload.customer_email = customerEmail;
-    }
-
-    const { data: updated, error: updateError } = await supabase
+  if (externalInvoiceId) {
+    const { data } = await supabase
       .from('dunning_cases')
-      .update(updatePayload)
+      .select('id, attempt_count')
+      .eq('tenant_id', tenantId)
+      .eq('provider', provider)
+      .eq('mode', mode)
+      .eq('external_invoice_id', externalInvoiceId)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    existingCase = data ?? null;
+  }
+
+  let caseId: string;
+
+  if (existingCase) {
+    const nextAttemptCount = (existingCase.attempt_count ?? 1) + 1;
+
+    const { data: updatedCase, error: updateCaseError } = await supabase
+      .from('dunning_cases')
+      .update({
+        status: 'retrying',
+        attempt_count: nextAttemptCount,
+        amount_minor: amountMinor,
+        currency,
+        customer_email: customerEmail,
+        customer_name: customerName,
+        failure_code: failureCode,
+        failure_reason: failureReason,
+        last_event_id: webhookEventId ?? null,
+        updated_at: nowIso,
+      })
       .eq('id', existingCase.id)
       .select('id')
       .single();
 
-    if (updateError) {
-      throw new Error(`dunning_cases update failed: ${updateError.message}`);
+    if (updateCaseError || !updatedCase) {
+      throw new Error(
+        `Failed to update dunning_cases: ${updateCaseError?.message || 'Unknown error'}`
+      );
     }
 
-    return updated;
-  }
+    caseId = updatedCase.id;
+  } else {
+    const { data: insertedCase, error: insertCaseError } = await supabase
+      .from('dunning_cases')
+      .insert({
+        tenant_id: tenantId,
+        provider,
+        mode,
+        external_invoice_id: externalInvoiceId,
+        external_customer_id: externalCustomerId,
+        external_subscription_id: externalSubscriptionId,
+        customer_email: customerEmail,
+        customer_name: customerName,
+        amount_minor: amountMinor,
+        currency,
+        status: 'retrying',
+        attempt_count: 1,
+        failure_code: failureCode,
+        failure_reason: failureReason,
+        last_event_id: webhookEventId ?? null,
+        created_at: nowIso,
+        updated_at: nowIso,
+      })
+      .select('id')
+      .single();
 
-  // 3. Create new dunning case using live table columns
-  const { data: created, error: insertError } = await supabase
-    .from('dunning_cases')
-    .insert({
-      id: crypto.randomUUID(),
-      tenant_id: event.tenantId,
-      provider: event.provider,
-      mode: event.mode,
-      external_invoice_id: event.externalReference,
-      external_customer_id: event.customerExternalId,
-      customer_email: customerEmail,
-      customer_name: customerName,
-      amount_minor: event.amountMinor,
-      recovered_amount_minor: 0,
-      currency: event.currency,
-      status: 'retrying',
-      failure_code: event.normalizedReason,
-      failure_reason: failureReason,
-      attempt_count: 1,
-      next_retry_at: nextRetryAt,
-      grace_expires_at: graceExpiresAt,
-      last_event_id: insertedEventId,
-      created_at: nowIso,
-      updated_at: nowIso,
-    })
-    .select('id')
-    .single();
-
-  if (insertError) {
-    if (insertError.code === '23505') {
-      const racedCase = await findCaseByInvoice(supabase, event);
-      return racedCase ? { id: racedCase.id } : null;
+    if (insertCaseError || !insertedCase) {
+      throw new Error(
+        `Failed to insert into dunning_cases: ${insertCaseError?.message || 'Unknown error'}`
+      );
     }
-    throw new Error(`dunning_cases insert failed: ${insertError.message}`);
+
+    caseId = insertedCase.id;
   }
 
-  return created;
+  // 2. Ensure a failed_invoices row exists with recovery_token and token_expires_at
+  let failedInvoiceId: string | null = null;
+  let recoveryToken: string | null = null;
+
+  const existingInvoice = externalInvoiceId
+    ? (
+        await supabase
+          .from('failed_invoices')
+          .select('id, recovery_token, token_expires_at, status, attempt_count, metadata')
+          .eq('tenant_id', tenantId)
+          .eq('paystack_invoice_code', externalInvoiceId)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+      ).data ?? null
+    : null;
+
+  const invoiceMetadata: Json = {
+    dunning_case_id: caseId,
+    provider,
+    mode,
+    amount_minor: amountMinor,
+    failure_code: failureCode,
+    failure_reason: failureReason,
+  };
+
+  if (existingInvoice) {
+    const nextToken = existingInvoice.recovery_token || crypto.randomUUID();
+    const nextExpiresAt = existingInvoice.token_expires_at || tokenExpiresAt;
+    const nextAttempts = (existingInvoice.attempt_count ?? 1) + 1;
+
+    const { data: updatedInvoice, error: updateInvoiceError } = await supabase
+      .from('failed_invoices')
+      .update({
+        customer_email: customerEmail,
+        customer_name: customerName,
+        paystack_customer_code: externalCustomerId,
+        paystack_subscription_code: externalSubscriptionId,
+        amount: amountMajor,
+        currency,
+        status: existingInvoice.status === 'recovered' ? 'recovered' : 'retrying',
+        recovery_token: nextToken,
+        token_expires_at: nextExpiresAt,
+        attempt_count: nextAttempts,
+        last_attempt_at: nowIso,
+        updated_at: nowIso,
+        metadata: invoiceMetadata,
+      })
+      .eq('id', existingInvoice.id)
+      .select('id, recovery_token')
+      .single();
+
+    if (updateInvoiceError) {
+      console.error('Failed to update failed_invoices:', updateInvoiceError.message);
+    } else if (updatedInvoice) {
+      failedInvoiceId = updatedInvoice.id;
+      recoveryToken = updatedInvoice.recovery_token;
+    }
+  } else {
+    const generatedToken = crypto.randomUUID();
+
+    const { data: insertedInvoice, error: insertInvoiceError } = await supabase
+      .from('failed_invoices')
+      .insert({
+        tenant_id: tenantId,
+        paystack_invoice_code: externalInvoiceId,
+        paystack_customer_code: externalCustomerId,
+        paystack_subscription_code: externalSubscriptionId,
+        customer_email: customerEmail,
+        customer_name: customerName,
+        amount: amountMajor,
+        currency,
+        status: 'retrying',
+        recovery_token: generatedToken,
+        token_expires_at: tokenExpiresAt,
+        attempt_count: 1,
+        last_attempt_at: nowIso,
+        created_at: nowIso,
+        updated_at: nowIso,
+        metadata: invoiceMetadata,
+      })
+      .select('id, recovery_token')
+      .single();
+
+    if (insertInvoiceError) {
+      console.error('Failed to insert into failed_invoices:', insertInvoiceError.message);
+    } else if (insertedInvoice) {
+      failedInvoiceId = insertedInvoice.id;
+      recoveryToken = insertedInvoice.recovery_token;
+    }
+  }
+
+  // 3. Log ingestion event in recovery_logs using a valid RecoveryEventType
+  if (failedInvoiceId) {
+    const eventType: RecoveryEventType = 'card_update_attempted';
+    const logPayload: Json = {
+      caseId,
+      failedInvoiceId,
+      recoveryToken,
+      webhookEventId: webhookEventId ?? null,
+      provider,
+      mode,
+      amountMinor,
+      currency,
+      failureCode,
+      failureReason,
+    };
+
+    const { error: logError } = await supabase.from('recovery_logs').insert({
+      tenant_id: tenantId,
+      failed_invoice_id: failedInvoiceId,
+      event_type: eventType,
+      status: 'pending',
+      message: `Ingested ${provider} failure (${externalInvoiceId || caseId}): ${failureReason}`,
+      payload: logPayload,
+    });
+
+    if (logError) {
+      console.error('Failed to write initial recovery_logs entry:', logError.message);
+    }
+  }
+
+  return {
+    caseId,
+    failedInvoiceId,
+    recoveryToken,
+  };
 }

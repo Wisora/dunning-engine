@@ -26,16 +26,14 @@ interface GatewayConnectionRow {
   config: Record<string, unknown> | null;
 }
 
-function buildTenantSlug(businessName: string, fallbackSeed: string): string {
-  const base = (businessName || fallbackSeed || 'workspace')
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40);
+function isEmailValue(value: string): boolean {
+  return value.includes('@');
+}
 
-  const suffix = Math.random().toString(36).slice(2, 6);
-  return `${base || 'workspace'}-${suffix}`;
+function normalizeCurrency(value: unknown, fallback = 'ZAR'): string {
+  if (typeof value !== 'string') return fallback;
+  const code = value.trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(code) ? code : fallback;
 }
 
 async function getAuthenticatedSupabase(req: Request) {
@@ -43,8 +41,8 @@ async function getAuthenticatedSupabase(req: Request) {
   const bearerMatch = authHeader?.match(/^Bearer\s+(.+)$/i);
   const token = bearerMatch?.[1]?.trim();
 
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
 
   if (token && supabaseUrl && supabaseAnonKey) {
     const tokenClient = createSupabaseClient<Database>(supabaseUrl, supabaseAnonKey, {
@@ -81,8 +79,8 @@ async function getAuthenticatedSupabase(req: Request) {
 function getDbClient(
   userClient: Awaited<ReturnType<typeof getAuthenticatedSupabase>>['supabase']
 ) {
-  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
 
   if (supabaseUrl && serviceRoleKey) {
     return createSupabaseClient<Database>(supabaseUrl, serviceRoleKey, {
@@ -97,23 +95,32 @@ function getDbClient(
 }
 
 function rowToFormState(row: GatewayConnectionRow): GatewayConnectionFormState {
-  const cfg = row.config ?? {};
-  const rawPublicKey = row.public_key ?? '';
+  const cfg =
+    row.config && typeof row.config === 'object' && !Array.isArray(row.config)
+      ? row.config
+      : {};
+  const rawPublicKey = (row.public_key ?? '').trim();
+  const publicKeyIsEmail = isEmailValue(rawPublicKey);
+  const safePublicKey = publicKeyIsEmail ? '' : rawPublicKey;
+
   const configEmail =
     typeof cfg.account_email === 'string' ? cfg.account_email.trim() : '';
   const fallbackEmail =
-    !configEmail && rawPublicKey.includes('@') ? rawPublicKey.trim() : '';
+    !configEmail && publicKeyIsEmail ? rawPublicKey : '';
 
   return {
     provider: row.provider,
     mode: row.mode,
-    publicKey: rawPublicKey,
-    secretKey: row.secret_key ?? '',
-    webhookSecret: row.webhook_secret ?? '',
+    publicKey: safePublicKey,
+    secretKey: (row.secret_key ?? '').trim(),
+    webhookSecret: (row.webhook_secret ?? '').trim(),
     accountEmail: configEmail || fallbackEmail,
-    payoneerProgramId: typeof cfg.program_id === 'string' ? cfg.program_id : '',
-    payoneerAccountRef: typeof cfg.account_ref === 'string' ? cfg.account_ref : '',
+    payoneerProgramId:
+      typeof cfg.program_id === 'string' ? cfg.program_id.trim() : '',
+    payoneerAccountRef:
+      typeof cfg.account_ref === 'string' ? cfg.account_ref.trim() : '',
     enabled: row.status !== 'disabled',
+    config: cfg,
   };
 }
 
@@ -200,6 +207,7 @@ export async function POST(req: Request) {
   }
 
   const db = getDbClient(supabase);
+  const nowIso = new Date().toISOString();
 
   let { data: membership, error: memberError } = await db
     .from('tenant_members')
@@ -216,10 +224,7 @@ export async function POST(req: Request) {
     typeof body.businessName === 'string' && body.businessName.trim()
       ? body.businessName.trim()
       : user.email?.split('@')[0] || 'My Workspace';
-  const defaultCurrency =
-    typeof body.defaultCurrency === 'string' && body.defaultCurrency.trim()
-      ? body.defaultCurrency.trim().toUpperCase()
-      : 'USD';
+  const defaultCurrency = normalizeCurrency(body.defaultCurrency, 'ZAR');
   const payoutEmail =
     typeof body.payoneerEmail === 'string'
       ? body.payoneerEmail.trim() || user.email || null
@@ -230,17 +235,21 @@ export async function POST(req: Request) {
       : payoutEmail || user.email || 'support@example.com';
 
   if (!membership) {
-    const newTenantPayload = {
+    const newTenantPayload: TenantInsert = {
+      user_id: user.id,
       name: businessName,
-      slug: buildTenantSlug(businessName, user.email?.split('@')[0] ?? user.id),
+      business_name: businessName,
       default_currency: defaultCurrency,
+      currency: defaultCurrency,
       payout_email: payoutEmail,
       support_email: supportEmail,
-    } as TenantInsert & { slug?: string };
+      created_at: nowIso,
+      updated_at: nowIso,
+    };
 
     const { data: createdTenant, error: createTenantError } = await db
       .from('tenants')
-      .insert([newTenantPayload] as TenantInsert[])
+      .insert(newTenantPayload)
       .select('id')
       .single();
 
@@ -255,11 +264,12 @@ export async function POST(req: Request) {
       tenant_id: createdTenant.id,
       user_id: user.id,
       role: 'owner',
+      created_at: nowIso,
     };
 
     const { error: createMemberError } = await db
       .from('tenant_members')
-      .insert([newMember]);
+      .insert(newMember);
 
     if (createMemberError) {
       return NextResponse.json(
@@ -287,12 +297,19 @@ export async function POST(req: Request) {
     );
   }
 
-  const tenantUpdate: TenantUpdate = {};
+  const tenantUpdate: TenantUpdate = {
+    updated_at: nowIso,
+  };
+
   if (typeof body.businessName === 'string' && body.businessName.trim()) {
-    tenantUpdate.name = body.businessName.trim();
+    const trimmedName = body.businessName.trim();
+    tenantUpdate.name = trimmedName;
+    tenantUpdate.business_name = trimmedName;
   }
   if (typeof body.defaultCurrency === 'string' && body.defaultCurrency.trim()) {
-    tenantUpdate.default_currency = body.defaultCurrency.trim().toUpperCase();
+    const normalizedCur = normalizeCurrency(body.defaultCurrency, 'ZAR');
+    tenantUpdate.default_currency = normalizedCur;
+    tenantUpdate.currency = normalizedCur;
   }
   if (typeof body.payoneerEmail === 'string') {
     tenantUpdate.payout_email = body.payoneerEmail.trim() || null;
@@ -301,7 +318,7 @@ export async function POST(req: Request) {
     tenantUpdate.support_email = body.supportEmail.trim();
   }
 
-  if (Object.keys(tenantUpdate).length > 0) {
+  if (Object.keys(tenantUpdate).length > 1) {
     const { error: tenantError } = await db
       .from('tenants')
       .update(tenantUpdate)
@@ -342,12 +359,15 @@ export async function POST(req: Request) {
         ? (existingConn.config as Record<string, unknown>)
         : {};
 
-    const publicKey =
+    const rawPublicKey =
       typeof rawConn.publicKey === 'string'
         ? rawConn.publicKey.trim()
         : typeof rawConn.public_key === 'string'
           ? rawConn.public_key.trim()
           : '';
+    const publicKeyIsEmail = isEmailValue(rawPublicKey);
+    const publicKey = publicKeyIsEmail ? '' : rawPublicKey;
+
     const secretKey =
       typeof rawConn.secretKey === 'string'
         ? rawConn.secretKey.trim()
@@ -375,7 +395,9 @@ export async function POST(req: Request) {
           ? rawConn.account_email.trim() || null
           : typeof incomingConfig.account_email === 'string'
             ? incomingConfig.account_email.trim() || null
-            : null;
+            : publicKeyIsEmail
+              ? rawPublicKey
+              : null;
 
     const programId =
       typeof rawConn.payoneerProgramId === 'string'
@@ -400,9 +422,15 @@ export async function POST(req: Request) {
         ? rawConn.enabled
         : rawConn.status !== 'disabled';
 
-    const resolvedPublicKey = publicKey || existingConn?.public_key || null;
-    const resolvedSecretKey = secretKey || existingConn?.secret_key || null;
-    const resolvedWebhookSecret = webhookSecret || existingConn?.webhook_secret || null;
+    const existingPublicKeyClean =
+      existingConn?.public_key && !isEmailValue(existingConn.public_key)
+        ? existingConn.public_key.trim()
+        : null;
+
+    const resolvedPublicKey = publicKey || existingPublicKeyClean || null;
+    const resolvedSecretKey = secretKey || existingConn?.secret_key?.trim() || null;
+    const resolvedWebhookSecret =
+      webhookSecret || existingConn?.webhook_secret?.trim() || null;
 
     const status = !enabled
       ? 'disabled'
@@ -429,7 +457,7 @@ export async function POST(req: Request) {
         program_id: programId,
         account_ref: accountRef,
       } as GatewayConnectionInsert['config'],
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     };
 
     const { data: savedRow, error: gwError } = await db
