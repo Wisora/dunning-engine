@@ -162,6 +162,7 @@ export interface Database {
           tenant_id: string;
           provider: GatewayProvider | string;
           mode: GatewayMode | string;
+          event_type?: string;
           external_event_id: string;
           payload: Json;
           created_at: string;
@@ -171,6 +172,7 @@ export interface Database {
           tenant_id: string;
           provider: GatewayProvider | string;
           mode?: GatewayMode | string;
+          event_type?: string;
           external_event_id: string;
           payload?: Json;
           created_at?: string;
@@ -180,6 +182,7 @@ export interface Database {
           tenant_id?: string;
           provider?: GatewayProvider | string;
           mode?: GatewayMode | string;
+          event_type?: string;
           external_event_id?: string;
           payload?: Json;
           created_at?: string;
