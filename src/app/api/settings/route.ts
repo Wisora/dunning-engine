@@ -36,6 +36,19 @@ function normalizeCurrency(value: unknown, fallback = 'ZAR'): string {
   return /^[A-Z]{3}$/.test(code) ? code : fallback;
 }
 
+function pickString(
+  obj: Record<string, unknown>,
+  keys: string[]
+): string | null {
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
 async function getAuthenticatedSupabase(req: Request) {
   const authHeader = req.headers.get('authorization');
   const bearerMatch = authHeader?.match(/^Bearer\s+(.+)$/i);
@@ -220,27 +233,31 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: memberError.message }, { status: 400 });
   }
 
-  const businessName =
-    typeof body.businessName === 'string' && body.businessName.trim()
-      ? body.businessName.trim()
-      : user.email?.split('@')[0] || 'My Workspace';
-  const defaultCurrency = normalizeCurrency(body.defaultCurrency, 'ZAR');
+  const workspaceName =
+    pickString(body, ['businessName', 'business_name', 'name']) ||
+    user.email?.split('@')[0] ||
+    'My Workspace';
+  const defaultCurrency = normalizeCurrency(
+    pickString(body, ['defaultCurrency', 'default_currency', 'currency']),
+    'ZAR'
+  );
   const payoutEmail =
     typeof body.payoneerEmail === 'string'
       ? body.payoneerEmail.trim() || user.email || null
-      : user.email || null;
+      : typeof body.payoutEmail === 'string'
+        ? body.payoutEmail.trim() || user.email || null
+        : user.email || null;
   const supportEmail =
-    typeof body.supportEmail === 'string' && body.supportEmail.trim()
-      ? body.supportEmail.trim()
-      : payoutEmail || user.email || 'support@example.com';
+    pickString(body, ['supportEmail', 'support_email']) ||
+    payoutEmail ||
+    user.email ||
+    'support@example.com';
 
   if (!membership) {
     const newTenantPayload: TenantInsert = {
       user_id: user.id,
-      name: businessName,
-      business_name: businessName,
+      name: workspaceName,
       default_currency: defaultCurrency,
-      currency: defaultCurrency,
       payout_email: payoutEmail,
       support_email: supportEmail,
       created_at: nowIso,
@@ -301,21 +318,29 @@ export async function POST(req: Request) {
     updated_at: nowIso,
   };
 
-  if (typeof body.businessName === 'string' && body.businessName.trim()) {
-    const trimmedName = body.businessName.trim();
-    tenantUpdate.name = trimmedName;
-    tenantUpdate.business_name = trimmedName;
+  const incomingName = pickString(body, ['businessName', 'business_name', 'name']);
+  if (incomingName) {
+    tenantUpdate.name = incomingName;
   }
-  if (typeof body.defaultCurrency === 'string' && body.defaultCurrency.trim()) {
-    const normalizedCur = normalizeCurrency(body.defaultCurrency, 'ZAR');
-    tenantUpdate.default_currency = normalizedCur;
-    tenantUpdate.currency = normalizedCur;
+
+  const incomingCurrency = pickString(body, [
+    'defaultCurrency',
+    'default_currency',
+    'currency',
+  ]);
+  if (incomingCurrency) {
+    tenantUpdate.default_currency = normalizeCurrency(incomingCurrency, 'ZAR');
   }
+
   if (typeof body.payoneerEmail === 'string') {
     tenantUpdate.payout_email = body.payoneerEmail.trim() || null;
+  } else if (typeof body.payoutEmail === 'string') {
+    tenantUpdate.payout_email = body.payoutEmail.trim() || null;
   }
-  if (typeof body.supportEmail === 'string' && body.supportEmail.trim()) {
-    tenantUpdate.support_email = body.supportEmail.trim();
+
+  const incomingSupportEmail = pickString(body, ['supportEmail', 'support_email']);
+  if (incomingSupportEmail) {
+    tenantUpdate.support_email = incomingSupportEmail;
   }
 
   if (Object.keys(tenantUpdate).length > 1) {
@@ -359,28 +384,6 @@ export async function POST(req: Request) {
         ? (existingConn.config as Record<string, unknown>)
         : {};
 
-    const rawPublicKey =
-      typeof rawConn.publicKey === 'string'
-        ? rawConn.publicKey.trim()
-        : typeof rawConn.public_key === 'string'
-          ? rawConn.public_key.trim()
-          : '';
-    const publicKeyIsEmail = isEmailValue(rawPublicKey);
-    const publicKey = publicKeyIsEmail ? '' : rawPublicKey;
-
-    const secretKey =
-      typeof rawConn.secretKey === 'string'
-        ? rawConn.secretKey.trim()
-        : typeof rawConn.secret_key === 'string'
-          ? rawConn.secret_key.trim()
-          : '';
-    const webhookSecret =
-      typeof rawConn.webhookSecret === 'string'
-        ? rawConn.webhookSecret.trim()
-        : typeof rawConn.webhook_secret === 'string'
-          ? rawConn.webhook_secret.trim()
-          : '';
-
     const incomingConfig =
       typeof rawConn.config === 'object' &&
       rawConn.config !== null &&
@@ -388,34 +391,28 @@ export async function POST(req: Request) {
         ? (rawConn.config as Record<string, unknown>)
         : {};
 
+    const rawPublicKey =
+      pickString(rawConn, ['publicKey', 'public_key']) ?? '';
+    const publicKeyIsEmail = isEmailValue(rawPublicKey);
+    const publicKey = publicKeyIsEmail ? '' : rawPublicKey;
+
+    const secretKey =
+      pickString(rawConn, ['secretKey', 'secret_key']) ?? '';
+    const webhookSecret =
+      pickString(rawConn, ['webhookSecret', 'webhook_secret']) ?? '';
+
     const accountEmail =
-      typeof rawConn.accountEmail === 'string'
-        ? rawConn.accountEmail.trim() || null
-        : typeof rawConn.account_email === 'string'
-          ? rawConn.account_email.trim() || null
-          : typeof incomingConfig.account_email === 'string'
-            ? incomingConfig.account_email.trim() || null
-            : publicKeyIsEmail
-              ? rawPublicKey
-              : null;
+      pickString(rawConn, ['accountEmail', 'account_email']) ??
+      pickString(incomingConfig, ['account_email']) ??
+      (publicKeyIsEmail ? rawPublicKey : null);
 
     const programId =
-      typeof rawConn.payoneerProgramId === 'string'
-        ? rawConn.payoneerProgramId.trim() || null
-        : typeof rawConn.program_id === 'string'
-          ? rawConn.program_id.trim() || null
-          : typeof incomingConfig.program_id === 'string'
-            ? incomingConfig.program_id.trim() || null
-            : null;
+      pickString(rawConn, ['payoneerProgramId', 'program_id']) ??
+      pickString(incomingConfig, ['program_id']);
 
     const accountRef =
-      typeof rawConn.payoneerAccountRef === 'string'
-        ? rawConn.payoneerAccountRef.trim() || null
-        : typeof rawConn.account_ref === 'string'
-          ? rawConn.account_ref.trim() || null
-          : typeof incomingConfig.account_ref === 'string'
-            ? incomingConfig.account_ref.trim() || null
-            : null;
+      pickString(rawConn, ['payoneerAccountRef', 'account_ref']) ??
+      pickString(incomingConfig, ['account_ref']);
 
     const enabled =
       typeof rawConn.enabled === 'boolean'

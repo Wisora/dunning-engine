@@ -102,32 +102,28 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 2. Resolve Paystack secret key (gateway connection -> tenant -> env)
+    // 2. Resolve Paystack secret key from tenant_gateway_connections, then env fallback
     const preferredMode = extractModeFromMetadata(invoice.metadata);
-    let gwQuery = supabaseAdmin
+    const { data: gwRows, error: gwError } = await supabaseAdmin
       .from('tenant_gateway_connections')
       .select('secret_key, mode, status')
       .eq('tenant_id', invoice.tenant_id)
       .eq('provider', 'paystack')
       .neq('status', 'disabled');
 
-    if (preferredMode) {
-      gwQuery = gwQuery.eq('mode', preferredMode);
+    if (gwError) {
+      return NextResponse.json({ error: gwError.message }, { status: 500 });
     }
 
-    const { data: gwRows } = await gwQuery;
-    const gwSecret =
-      gwRows?.find((row) => row.secret_key?.trim())?.secret_key?.trim() || null;
-
-    const { data: tenantRow } = await supabaseAdmin
-      .from('tenants')
-      .select('paystack_secret_key')
-      .eq('id', invoice.tenant_id)
-      .maybeSingle();
+    const matchingRow =
+      (preferredMode
+        ? gwRows?.find((row) => row.mode === preferredMode && row.secret_key?.trim())
+        : null) ||
+      gwRows?.find((row) => row.secret_key?.trim()) ||
+      null;
 
     const paystackSecretKey =
-      gwSecret ||
-      tenantRow?.paystack_secret_key?.trim() ||
+      matchingRow?.secret_key?.trim() ||
       process.env.PAYSTACK_SECRET_KEY?.trim() ||
       null;
 
@@ -171,10 +167,10 @@ export async function POST(req: NextRequest) {
 
     const expectedCurrency = (invoice.currency || 'ZAR').trim().toUpperCase();
     const paidCurrency = (txData.currency || '').trim().toUpperCase();
-    if (paidCurrency && paidCurrency !== expectedCurrency) {
+    if (!paidCurrency || paidCurrency !== expectedCurrency) {
       return NextResponse.json(
         {
-          error: `Payment currency mismatch (expected ${expectedCurrency}, got ${paidCurrency})`,
+          error: `Payment currency mismatch (expected ${expectedCurrency}, got ${paidCurrency || 'unknown'})`,
         },
         { status: 409 }
       );
@@ -193,23 +189,40 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 4. Update failed_invoices to 'recovered'
+    // 4. Atomically transition failed_invoices to 'recovered'
     const nowIso = new Date().toISOString();
-    const { error: updateError } = await supabaseAdmin
+    const verifiedRef = txData.reference?.trim() || reference;
+
+    const { data: updatedInvoice, error: updateError } = await supabaseAdmin
       .from('failed_invoices')
       .update({
         status: 'recovered',
         recovered_at: nowIso,
         updated_at: nowIso,
-        paystack_transaction_reference: txData.reference?.trim() || reference,
+        paystack_transaction_reference: verifiedRef,
       })
-      .eq('id', invoice.id);
+      .eq('id', invoice.id)
+      .neq('status', 'recovered')
+      .select('id')
+      .maybeSingle();
 
     if (updateError) {
       throw new Error(`Failed to update invoice: ${updateError.message}`);
     }
 
-    // 5. Synchronize matching dunning_cases row so dashboard metrics stay accurate
+    if (!updatedInvoice) {
+      return NextResponse.json(
+        {
+          success: true,
+          alreadyRecovered: true,
+          message: 'Invoice already recovered',
+          reference: verifiedRef,
+        },
+        { status: 200 }
+      );
+    }
+
+    // 5. Synchronize matching dunning_cases row(s)
     if (invoice.paystack_invoice_code) {
       const { error: caseUpdateError } = await supabaseAdmin
         .from('dunning_cases')
@@ -226,12 +239,31 @@ export async function POST(req: NextRequest) {
       if (caseUpdateError) {
         console.error('Failed to sync dunning_cases recovery:', caseUpdateError.message);
       }
+    } else if (invoice.customer_email) {
+      const { error: fallbackCaseError } = await supabaseAdmin
+        .from('dunning_cases')
+        .update({
+          status: 'recovered',
+          recovered_amount_minor: paidMinor,
+          recovered_at: nowIso,
+          updated_at: nowIso,
+        })
+        .eq('tenant_id', invoice.tenant_id)
+        .eq('customer_email', invoice.customer_email)
+        .in('status', ['pending', 'retrying']);
+
+      if (fallbackCaseError) {
+        console.error(
+          'Failed to sync fallback dunning_cases recovery:',
+          fallbackCaseError.message
+        );
+      }
     }
 
     // 6. Write audit entry to recovery_logs
     const logPayload: Json = {
       reference,
-      verifiedReference: txData.reference ?? reference,
+      verifiedReference: verifiedRef,
       token,
       amountMinor: paidMinor,
       currency: expectedCurrency,
@@ -243,7 +275,7 @@ export async function POST(req: NextRequest) {
       failed_invoice_id: invoice.id,
       event_type: 'payment_recovered',
       status: 'success',
-      message: `Invoice recovered via customer recovery page (Ref: ${reference})`,
+      message: `Invoice recovered via customer recovery page (Ref: ${verifiedRef})`,
       payload: logPayload,
     });
 
@@ -254,7 +286,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       success: true,
       recovered_at: nowIso,
-      reference: txData.reference?.trim() || reference,
+      reference: verifiedRef,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Server error';
