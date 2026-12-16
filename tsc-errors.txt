@@ -1,2 +1,0 @@
-.next/types/app/recover/confirm/route.ts(2,24): error TS2307: Cannot find module '../../../../../src/app/recover/confirm/route.js' or its corresponding type declarations.
-.next/types/app/recover/confirm/route.ts(5,29): error TS2307: Cannot find module '../../../../../src/app/recover/confirm/route.js' or its corresponding type declarations.
