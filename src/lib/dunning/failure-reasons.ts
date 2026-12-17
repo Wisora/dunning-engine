@@ -2,11 +2,12 @@ import type { GatewayProvider, NormalizedFailureReason } from './types';
 
 function hasTerm(text: string, term: string): boolean {
   if (!text || !term) return false;
-  if (!term.includes(' ') && !term.includes('_')) {
-    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const needle = term.toLowerCase();
+  if (!needle.includes(' ') && !needle.includes('_')) {
+    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return new RegExp(`\\b${escaped}\\b`, 'i').test(text);
   }
-  return text.includes(term);
+  return text.includes(needle);
 }
 
 export function normalizeFailureReason(

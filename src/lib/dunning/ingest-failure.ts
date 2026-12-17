@@ -18,7 +18,12 @@ export interface IngestPaymentFailureResult {
   recoveryToken: string | null;
 }
 
-function readOptionalString(record: Record<string, unknown>, keys: string[]): string | null {
+const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
+
+function readOptionalString(
+  record: Record<string, unknown>,
+  keys: string[]
+): string | null {
   for (const key of keys) {
     const val = record[key];
     if (typeof val === 'string' && val.trim()) {
@@ -28,11 +33,35 @@ function readOptionalString(record: Record<string, unknown>, keys: string[]): st
   return null;
 }
 
+function minorToMajor(amountMinor: number, currency: string): number {
+  const factor = ZERO_DECIMAL_CURRENCIES.has(currency.toUpperCase()) ? 1 : 100;
+  return Number((amountMinor / factor).toFixed(2));
+}
+
+function summarizeTokenForLog(token: string | null): Json {
+  if (!token) return null;
+  return {
+    tokenPrefix: token.slice(0, 6),
+    tokenSha256: crypto
+      .createHash('sha256')
+      .update(token)
+      .digest('hex')
+      .slice(0, 16),
+  };
+}
+
 export async function ingestPaymentFailure(
   supabase: SupabaseClient<Database>,
   input: IngestPaymentFailureInput
 ): Promise<IngestPaymentFailureResult> {
-  const { tenantId, provider, mode, failure, webhookEventId = null, tokenTtlDays = 7 } = input;
+  const {
+    tenantId,
+    provider,
+    mode,
+    failure,
+    webhookEventId = null,
+    tokenTtlDays = 7,
+  } = input;
   const rawFailure = failure as unknown as Record<string, unknown>;
 
   const now = new Date();
@@ -41,21 +70,29 @@ export async function ingestPaymentFailure(
     now.getTime() + Math.max(1, tokenTtlDays) * 24 * 60 * 60 * 1000
   ).toISOString();
 
-  const amountMinor = Math.max(0, Math.round(Number(failure.amountMinor ?? 0) || 0));
-  const amountMajor = Number((amountMinor / 100).toFixed(2));
-  const currency = (failure.currency || 'USD').trim().toUpperCase();
+  const amountMinor = Math.max(
+    0,
+    Math.round(Number(failure.amountMinor ?? 0) || 0)
+  );
+  const currency = (failure.currency || 'ZAR').trim().toUpperCase();
+  const amountMajor = minorToMajor(amountMinor, currency);
   const customerEmail =
     (failure.customerEmail || '').trim().toLowerCase() || 'unknown@example.com';
-  const customerName = readOptionalString(rawFailure, ['customerName', 'customer_name']);
+  const customerName = readOptionalString(rawFailure, [
+    'customerName',
+    'customer_name',
+  ]);
 
   const externalInvoiceId = readOptionalString(rawFailure, [
     'externalInvoiceId',
     'invoiceId',
+    'externalReference',
     'reference',
     'external_invoice_id',
   ]);
   const externalCustomerId = readOptionalString(rawFailure, [
     'externalCustomerId',
+    'customerExternalId',
     'customerId',
     'customerCode',
     'external_customer_id',
@@ -73,6 +110,8 @@ export async function ingestPaymentFailure(
   ]);
   const failureReason =
     readOptionalString(rawFailure, [
+      'rawFailureReason',
+      'rawFailureMessage',
       'failureReason',
       'failureMessage',
       'reason',
@@ -81,12 +120,16 @@ export async function ingestPaymentFailure(
     ]) || 'Payment failed';
 
   // 1. Find existing dunning case if externalInvoiceId is present
-  let existingCase: { id: string; attempt_count: number } | null = null;
+  let existingCase: {
+    id: string;
+    attempt_count: number | null;
+    status: string | null;
+  } | null = null;
 
   if (externalInvoiceId) {
     const { data } = await supabase
       .from('dunning_cases')
-      .select('id, attempt_count')
+      .select('id, attempt_count, status')
       .eq('tenant_id', tenantId)
       .eq('provider', provider)
       .eq('mode', mode)
@@ -101,12 +144,13 @@ export async function ingestPaymentFailure(
   let caseId: string;
 
   if (existingCase) {
+    const isAlreadyRecovered = existingCase.status === 'recovered';
     const nextAttemptCount = (existingCase.attempt_count ?? 1) + 1;
 
     const { data: updatedCase, error: updateCaseError } = await supabase
       .from('dunning_cases')
       .update({
-        status: 'retrying',
+        status: isAlreadyRecovered ? 'recovered' : 'retrying',
         attempt_count: nextAttemptCount,
         amount_minor: amountMinor,
         currency,
@@ -170,7 +214,9 @@ export async function ingestPaymentFailure(
     ? (
         await supabase
           .from('failed_invoices')
-          .select('id, recovery_token, token_expires_at, status, attempt_count, metadata')
+          .select(
+            'id, recovery_token, token_expires_at, status, attempt_count, metadata'
+          )
           .eq('tenant_id', tenantId)
           .eq('paystack_invoice_code', externalInvoiceId)
           .order('created_at', { ascending: false })
@@ -179,7 +225,15 @@ export async function ingestPaymentFailure(
       ).data ?? null
     : null;
 
+  const baseMeta =
+    existingInvoice?.metadata &&
+    typeof existingInvoice.metadata === 'object' &&
+    !Array.isArray(existingInvoice.metadata)
+      ? (existingInvoice.metadata as Record<string, Json>)
+      : {};
+
   const invoiceMetadata: Json = {
+    ...baseMeta,
     dunning_case_id: caseId,
     provider,
     mode,
@@ -202,7 +256,8 @@ export async function ingestPaymentFailure(
         paystack_subscription_code: externalSubscriptionId,
         amount: amountMajor,
         currency,
-        status: existingInvoice.status === 'recovered' ? 'recovered' : 'retrying',
+        status:
+          existingInvoice.status === 'recovered' ? 'recovered' : 'retrying',
         recovery_token: nextToken,
         token_expires_at: nextExpiresAt,
         attempt_count: nextAttempts,
@@ -215,7 +270,10 @@ export async function ingestPaymentFailure(
       .single();
 
     if (updateInvoiceError) {
-      console.error('Failed to update failed_invoices:', updateInvoiceError.message);
+      console.error(
+        'Failed to update failed_invoices:',
+        updateInvoiceError.message
+      );
     } else if (updatedInvoice) {
       failedInvoiceId = updatedInvoice.id;
       recoveryToken = updatedInvoice.recovery_token;
@@ -247,7 +305,10 @@ export async function ingestPaymentFailure(
       .single();
 
     if (insertInvoiceError) {
-      console.error('Failed to insert into failed_invoices:', insertInvoiceError.message);
+      console.error(
+        'Failed to insert into failed_invoices:',
+        insertInvoiceError.message
+      );
     } else if (insertedInvoice) {
       failedInvoiceId = insertedInvoice.id;
       recoveryToken = insertedInvoice.recovery_token;
@@ -260,7 +321,7 @@ export async function ingestPaymentFailure(
     const logPayload: Json = {
       caseId,
       failedInvoiceId,
-      recoveryToken,
+      recoveryTokenMeta: summarizeTokenForLog(recoveryToken),
       webhookEventId: webhookEventId ?? null,
       provider,
       mode,
@@ -280,7 +341,10 @@ export async function ingestPaymentFailure(
     });
 
     if (logError) {
-      console.error('Failed to write initial recovery_logs entry:', logError.message);
+      console.error(
+        'Failed to write initial recovery_logs entry:',
+        logError.message
+      );
     }
   }
 

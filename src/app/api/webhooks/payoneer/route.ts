@@ -445,7 +445,7 @@ export async function POST(req: Request) {
         event_type: rawEventType,
         external_event_id: normalizedEvent.externalEventId,
         payload: payload as Json,
-        created_at: new Date().toISOString(),
+        signature_valid: true,
       })
       .select('id')
       .single();

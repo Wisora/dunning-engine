@@ -8,7 +8,6 @@ import { SiteFooter } from '@/components/SiteFooter';
 
 const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
 const DEFAULT_SUPPORT_EMAIL = 'contact@wisorainnovations.com';
-const ENV_PAYSTACK_PUBLIC_KEY = process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY?.trim() || '';
 
 interface InvoiceDetails {
   invoice_id: string;
@@ -165,7 +164,8 @@ export default function PaymentRecoveryPage() {
   const handlePaystackPayment = useCallback(async () => {
     if (isProcessingPayment) return;
 
-    const publicKey = invoice?.paystack_public_key?.trim() || ENV_PAYSTACK_PUBLIC_KEY;
+    const fallbackPublicKey = process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY?.trim() || '';
+    const publicKey = invoice?.paystack_public_key?.trim() || fallbackPublicKey;
     const customerEmail = invoice?.customer_email?.trim() || '';
 
     if (!invoice || !token) {

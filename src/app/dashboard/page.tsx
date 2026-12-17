@@ -276,35 +276,29 @@ export default function FounderDashboard() {
 
           const tenantLookupId = membership?.tenant_id ?? null;
 
-          const { data: tenantRow } = tenantLookupId
-            ? await supabase
-                .from('tenants')
-                .select('*')
-                .eq('id', tenantLookupId)
-                .maybeSingle()
-            : await supabase
-                .from('tenants')
-                .select('*')
-                .eq('user_id', userId)
-                .maybeSingle();
+          if (tenantLookupId) {
+            const { data: tenantRow } = await supabase
+              .from('tenants')
+              .select('id, name, default_currency, payout_email')
+              .eq('id', tenantLookupId)
+              .maybeSingle();
 
-          if (!mountedRef.current || requestId !== fetchSeqRef.current) return;
+            if (!mountedRef.current || requestId !== fetchSeqRef.current) return;
 
-          if (tenantRow) {
-            resolvedTenant = {
-              id: tenantRow.id,
-              name: tenantRow.name || tenantRow.business_name || 'Workspace',
-              default_currency: normalizeCurrencyCode(
-                tenantRow.default_currency || tenantRow.currency
-              ),
-              payout_email: tenantRow.payout_email ?? tenantRow.payoneer_email ?? null,
-            };
-            setTenant(resolvedTenant);
-            setWorkspaceForm({
-              businessName: resolvedTenant.name,
-              defaultCurrency: resolvedTenant.default_currency,
-              payoutEmail: resolvedTenant.payout_email || '',
-            });
+            if (tenantRow) {
+              resolvedTenant = {
+                id: tenantRow.id,
+                name: tenantRow.name || 'Workspace',
+                default_currency: normalizeCurrencyCode(tenantRow.default_currency),
+                payout_email: tenantRow.payout_email ?? null,
+              };
+              setTenant(resolvedTenant);
+              setWorkspaceForm({
+                businessName: resolvedTenant.name,
+                defaultCurrency: resolvedTenant.default_currency,
+                payoutEmail: resolvedTenant.payout_email || '',
+              });
+            }
           }
         }
 

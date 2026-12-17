@@ -36,6 +36,17 @@ function normalizeCurrency(value: unknown, fallback = 'ZAR'): string {
   return /^[A-Z]{3}$/.test(code) ? code : fallback;
 }
 
+function buildTenantSlug(name: string): string {
+  const base = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  const prefix = base || 'workspace';
+  const suffix = Math.random().toString(36).slice(2, 7);
+  return `${prefix}-${suffix}`;
+}
+
 function pickString(
   obj: Record<string, unknown>,
   keys: string[]
@@ -255,8 +266,8 @@ export async function POST(req: Request) {
 
   if (!membership) {
     const newTenantPayload: TenantInsert = {
-      user_id: user.id,
       name: workspaceName,
+      slug: buildTenantSlug(workspaceName),
       default_currency: defaultCurrency,
       payout_email: payoutEmail,
       support_email: supportEmail,
@@ -447,6 +458,7 @@ export async function POST(req: Request) {
       secret_key: resolvedSecretKey,
       webhook_secret: resolvedWebhookSecret,
       status,
+      is_enabled: enabled,
       config: {
         ...existingConfig,
         ...incomingConfig,

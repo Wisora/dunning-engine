@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import type { Database, Json } from '@/types/database.types';
@@ -26,7 +27,11 @@ function majorToMinor(amountMajor: number, currency: string): number {
 }
 
 function extractModeFromMetadata(metadata: Json): GatewayMode | null {
-  if (typeof metadata === 'object' && metadata !== null && !Array.isArray(metadata)) {
+  if (
+    typeof metadata === 'object' &&
+    metadata !== null &&
+    !Array.isArray(metadata)
+  ) {
     const rawMode = (metadata as Record<string, unknown>).mode;
     if (typeof rawMode === 'string') {
       const normalized = rawMode.trim().toLowerCase();
@@ -38,6 +43,16 @@ function extractModeFromMetadata(metadata: Json): GatewayMode | null {
   return null;
 }
 
+function summarizeTokenForLog(token: string): {
+  tokenPrefix: string;
+  tokenSha256: string;
+} {
+  return {
+    tokenPrefix: token.slice(0, 6),
+    tokenSha256: crypto.createHash('sha256').update(token).digest('hex').slice(0, 16),
+  };
+}
+
 export async function POST(req: NextRequest) {
   try {
     const body = (await req.json().catch(() => null)) as {
@@ -46,7 +61,8 @@ export async function POST(req: NextRequest) {
     } | null;
 
     const token = typeof body?.token === 'string' ? body.token.trim() : '';
-    const reference = typeof body?.reference === 'string' ? body.reference.trim() : '';
+    const reference =
+      typeof body?.reference === 'string' ? body.reference.trim() : '';
 
     if (!token || !reference) {
       return NextResponse.json(
@@ -73,7 +89,11 @@ export async function POST(req: NextRequest) {
       .maybeSingle();
 
     if (invoiceError) {
-      return NextResponse.json({ error: invoiceError.message }, { status: 500 });
+      console.error('Failed to query failed_invoices:', invoiceError.message);
+      return NextResponse.json(
+        { error: 'Unable to validate recovery token' },
+        { status: 500 }
+      );
     }
 
     if (!invoice) {
@@ -95,37 +115,53 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (invoice.token_expires_at && Date.parse(invoice.token_expires_at) <= Date.now()) {
+    if (
+      invoice.token_expires_at &&
+      Date.parse(invoice.token_expires_at) <= Date.now()
+    ) {
       return NextResponse.json(
         { error: 'Recovery link has expired' },
         { status: 410 }
       );
     }
 
-    // 2. Resolve Paystack secret key from tenant_gateway_connections, then env fallback
-    const preferredMode = extractModeFromMetadata(invoice.metadata);
-    const { data: gwRows, error: gwError } = await supabaseAdmin
+    // 2. Resolve Paystack secret key strictly matching the invoice's mode when known
+    const targetMode: GatewayMode =
+      extractModeFromMetadata(invoice.metadata) ??
+      (process.env.NODE_ENV === 'production' ? 'live' : 'test');
+
+    const { data: conn, error: gwError } = await supabaseAdmin
       .from('tenant_gateway_connections')
       .select('secret_key, mode, status')
       .eq('tenant_id', invoice.tenant_id)
       .eq('provider', 'paystack')
-      .neq('status', 'disabled');
+      .eq('mode', targetMode)
+      .maybeSingle();
 
     if (gwError) {
-      return NextResponse.json({ error: gwError.message }, { status: 500 });
+      console.error('Failed to load gateway connection:', gwError.message);
+      return NextResponse.json(
+        { error: 'Unable to verify gateway configuration' },
+        { status: 500 }
+      );
     }
 
-    const matchingRow =
-      (preferredMode
-        ? gwRows?.find((row) => row.mode === preferredMode && row.secret_key?.trim())
-        : null) ||
-      gwRows?.find((row) => row.secret_key?.trim()) ||
-      null;
+    if (conn?.status === 'disabled') {
+      return NextResponse.json(
+        { error: `Paystack ${targetMode} connection is disabled for this workspace` },
+        { status: 403 }
+      );
+    }
 
     const paystackSecretKey =
-      matchingRow?.secret_key?.trim() ||
-      process.env.PAYSTACK_SECRET_KEY?.trim() ||
-      null;
+      conn?.secret_key?.trim() ||
+      (targetMode === 'live'
+        ? process.env.PAYSTACK_LIVE_SECRET_KEY?.trim() ||
+          process.env.PAYSTACK_SECRET_KEY?.trim() ||
+          null
+        : process.env.PAYSTACK_TEST_SECRET_KEY?.trim() ||
+          process.env.PAYSTACK_SECRET_KEY?.trim() ||
+          null);
 
     if (!paystackSecretKey) {
       return NextResponse.json(
@@ -154,6 +190,7 @@ export async function POST(req: NextRequest) {
         amount?: number;
         currency?: string;
         reference?: string;
+        customer?: { email?: string | null };
       };
     } | null;
 
@@ -176,15 +213,35 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const expectedMinor = majorToMinor(Number(invoice.amount || 0), expectedCurrency);
-    const paidMinor =
-      typeof txData.amount === 'number' && Number.isFinite(txData.amount)
-        ? Math.round(txData.amount)
-        : expectedMinor;
+    if (
+      typeof txData.amount !== 'number' ||
+      !Number.isFinite(txData.amount) ||
+      txData.amount <= 0
+    ) {
+      return NextResponse.json(
+        { error: 'Verified payment amount is missing or invalid' },
+        { status: 409 }
+      );
+    }
+
+    const expectedMinor = majorToMinor(
+      Number(invoice.amount || 0),
+      expectedCurrency
+    );
+    const paidMinor = Math.round(txData.amount);
 
     if (expectedMinor > 0 && paidMinor < expectedMinor) {
       return NextResponse.json(
         { error: 'Verified payment amount is less than the invoice balance due' },
+        { status: 409 }
+      );
+    }
+
+    const paidEmail = txData.customer?.email?.trim().toLowerCase() || null;
+    const expectedEmail = invoice.customer_email?.trim().toLowerCase() || null;
+    if (expectedEmail && paidEmail && paidEmail !== expectedEmail) {
+      return NextResponse.json(
+        { error: 'Payment customer email does not match the invoice customer' },
         { status: 409 }
       );
     }
@@ -222,7 +279,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 5. Synchronize matching dunning_cases row(s)
+    // 5. Synchronize matching dunning_cases row without over-matching other open cases
     if (invoice.paystack_invoice_code) {
       const { error: caseUpdateError } = await supabaseAdmin
         .from('dunning_cases')
@@ -233,38 +290,60 @@ export async function POST(req: NextRequest) {
           updated_at: nowIso,
         })
         .eq('tenant_id', invoice.tenant_id)
+        .eq('mode', targetMode)
         .eq('external_invoice_id', invoice.paystack_invoice_code)
         .neq('status', 'recovered');
 
       if (caseUpdateError) {
-        console.error('Failed to sync dunning_cases recovery:', caseUpdateError.message);
+        console.error(
+          'Failed to sync dunning_cases recovery:',
+          caseUpdateError.message
+        );
       }
     } else if (invoice.customer_email) {
-      const { error: fallbackCaseError } = await supabaseAdmin
+      const { data: candidateCase, error: lookupCaseError } = await supabaseAdmin
         .from('dunning_cases')
-        .update({
-          status: 'recovered',
-          recovered_amount_minor: paidMinor,
-          recovered_at: nowIso,
-          updated_at: nowIso,
-        })
+        .select('id')
         .eq('tenant_id', invoice.tenant_id)
+        .eq('mode', targetMode)
         .eq('customer_email', invoice.customer_email)
-        .in('status', ['pending', 'retrying']);
+        .in('status', ['pending', 'retrying'])
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
 
-      if (fallbackCaseError) {
+      if (lookupCaseError) {
         console.error(
-          'Failed to sync fallback dunning_cases recovery:',
-          fallbackCaseError.message
+          'Failed to look up fallback dunning case:',
+          lookupCaseError.message
         );
+      } else if (candidateCase) {
+        const { error: fallbackCaseError } = await supabaseAdmin
+          .from('dunning_cases')
+          .update({
+            status: 'recovered',
+            recovered_amount_minor: paidMinor,
+            recovered_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', candidateCase.id)
+          .neq('status', 'recovered');
+
+        if (fallbackCaseError) {
+          console.error(
+            'Failed to sync fallback dunning_cases recovery:',
+            fallbackCaseError.message
+          );
+        }
       }
     }
 
-    // 6. Write audit entry to recovery_logs
+    // 6. Write audit entry to recovery_logs without storing the raw recovery token
     const logPayload: Json = {
       reference,
       verifiedReference: verifiedRef,
-      token,
+      mode: targetMode,
+      tokenMeta: summarizeTokenForLog(token),
       amountMinor: paidMinor,
       currency: expectedCurrency,
       timestamp: nowIso,
@@ -289,7 +368,10 @@ export async function POST(req: NextRequest) {
       reference: verifiedRef,
     });
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Server error';
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error('Recovery confirmation error:', err);
+    return NextResponse.json(
+      { error: 'Unable to confirm payment recovery' },
+      { status: 500 }
+    );
   }
 }

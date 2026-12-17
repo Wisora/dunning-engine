@@ -12,8 +12,8 @@ import type {
 export const runtime = 'nodejs';
 
 const SIGNATURE_HEADERS = [
+  'x-paystack-signature',
   'x-signature-sha256',
-  'x-payoneer-signature',
   'x-hook-signature',
   'x-hub-signature-256',
   'hmac-sha256',
@@ -23,6 +23,7 @@ const FAILURE_STATUSES = new Set([
   'failed',
   'declined',
   'rejected',
+  'abandoned',
   'debit_failed',
   'debit_declined',
   'preauthorization_failed',
@@ -47,41 +48,50 @@ function extractSignature(req: Request): string | null {
   for (const headerName of SIGNATURE_HEADERS) {
     const raw = req.headers.get(headerName)?.trim();
     if (raw) {
-      return raw.replace(/^sha256=/i, '').trim();
+      return raw.replace(/^(sha512|sha256)=/i, '').trim();
     }
   }
   return null;
 }
 
-function verifyHmacSha256(
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function verifyPaystackSignature(
   rawBody: string,
   providedSignature: string | null,
   secret: string
 ): boolean {
   if (!providedSignature || !secret) return false;
 
-  const expectedHex = crypto
+  // Paystack signs webhook payloads with HMAC-SHA512 (hex); keep SHA-256 fallback for custom/test callers
+  const expectedSha512Hex = crypto
+    .createHmac('sha512', secret)
+    .update(rawBody, 'utf8')
+    .digest('hex');
+
+  if (constantTimeEquals(providedSignature.toLowerCase(), expectedSha512Hex.toLowerCase())) {
+    return true;
+  }
+
+  const expectedSha256Hex = crypto
     .createHmac('sha256', secret)
     .update(rawBody, 'utf8')
     .digest('hex');
 
-  const expectedBase64 = crypto
+  const expectedSha256Base64 = crypto
     .createHmac('sha256', secret)
     .update(rawBody, 'utf8')
     .digest('base64');
 
-  const providedBuf = Buffer.from(providedSignature, 'utf8');
-  const hexBuf = Buffer.from(expectedHex, 'utf8');
-  const b64Buf = Buffer.from(expectedBase64, 'utf8');
-
-  if (providedBuf.length === hexBuf.length && crypto.timingSafeEqual(providedBuf, hexBuf)) {
-    return true;
-  }
-  if (providedBuf.length === b64Buf.length && crypto.timingSafeEqual(providedBuf, b64Buf)) {
-    return true;
-  }
-
-  return false;
+  return (
+    constantTimeEquals(providedSignature.toLowerCase(), expectedSha256Hex.toLowerCase()) ||
+    constantTimeEquals(providedSignature, expectedSha256Base64)
+  );
 }
 
 function resolveMode(
@@ -89,21 +99,31 @@ function resolveMode(
   dataObj: Record<string, unknown>,
   req: Request
 ): GatewayMode {
-  const urlMode = new URL(req.url).searchParams.get('mode')?.toLowerCase();
-  if (urlMode === 'live' || urlMode === 'test') return urlMode;
-
-  if (
-    payload.livemode === true ||
-    dataObj.livemode === true ||
-    String(dataObj.mode ?? payload.mode ?? '').toLowerCase() === 'live'
-  ) {
+  if (payload.livemode === true || dataObj.livemode === true) {
     return 'live';
   }
-  const envStr = String(dataObj.environment ?? payload.environment ?? '').toLowerCase();
+  if (payload.livemode === false || dataObj.livemode === false) {
+    return 'test';
+  }
+
+  const modeField = String(dataObj.mode ?? payload.mode ?? '').toLowerCase();
+  if (modeField === 'live' || modeField === 'production') return 'live';
+  if (modeField === 'test' || modeField === 'sandbox') return 'test';
+
+  const envStr = String(
+    dataObj.environment ?? payload.environment ?? ''
+  ).toLowerCase();
   if (envStr.includes('prod') || envStr.includes('live')) {
     return 'live';
   }
-  return 'test';
+  if (envStr.includes('test') || envStr.includes('sandbox')) {
+    return 'test';
+  }
+
+  const urlMode = new URL(req.url).searchParams.get('mode')?.toLowerCase();
+  if (urlMode === 'live' || urlMode === 'test') return urlMode;
+
+  return process.env.NODE_ENV === 'production' ? 'live' : 'test';
 }
 
 function resolveTenantId(
@@ -111,10 +131,6 @@ function resolveTenantId(
   payload: Record<string, unknown>,
   dataObj: Record<string, unknown>
 ): string | null {
-  const url = new URL(req.url);
-  const fromQuery = url.searchParams.get('tenantId')?.trim();
-  if (fromQuery) return fromQuery;
-
   const metadataObj =
     typeof dataObj.metadata === 'object' && dataObj.metadata !== null
       ? (dataObj.metadata as Record<string, unknown>)
@@ -129,19 +145,23 @@ function resolveTenantId(
         ? metadataObj.tenantId.trim()
         : '';
 
-  return fromMeta || null;
+  if (fromMeta) return fromMeta;
+
+  const url = new URL(req.url);
+  const fromQuery = url.searchParams.get('tenantId')?.trim();
+  return fromQuery || null;
 }
 
-async function resolvePayoneerSecret(
+async function resolvePaystackSecret(
   supabase: NonNullable<ReturnType<typeof getServiceRoleClient>>,
   tenantId: string,
   mode: GatewayMode
 ): Promise<{ webhookSecret: string | null; disabled: boolean }> {
   const { data: conn } = await supabase
     .from('tenant_gateway_connections')
-    .select('webhook_secret, secret_key, status')
+    .select('webhook_secret, status')
     .eq('tenant_id', tenantId)
-    .eq('provider', 'payoneer')
+    .eq('provider', 'paystack')
     .eq('mode', mode)
     .maybeSingle();
 
@@ -149,18 +169,18 @@ async function resolvePayoneerSecret(
     return { webhookSecret: null, disabled: true };
   }
 
-  const dbSecret = conn?.webhook_secret?.trim() || conn?.secret_key?.trim() || null;
+  const dbSecret = conn?.webhook_secret?.trim() || null;
   if (dbSecret) {
     return { webhookSecret: dbSecret, disabled: false };
   }
 
   const envSecret =
     mode === 'live'
-      ? process.env.PAYONEER_LIVE_WEBHOOK_SECRET ||
-        process.env.PAYONEER_WEBHOOK_SECRET ||
+      ? process.env.PAYSTACK_LIVE_WEBHOOK_SECRET ||
+        process.env.PAYSTACK_WEBHOOK_SECRET ||
         null
-      : process.env.PAYONEER_TEST_WEBHOOK_SECRET ||
-        process.env.PAYONEER_WEBHOOK_SECRET ||
+      : process.env.PAYSTACK_TEST_WEBHOOK_SECRET ||
+        process.env.PAYSTACK_WEBHOOK_SECRET ||
         null;
 
   return {
@@ -169,27 +189,49 @@ async function resolvePayoneerSecret(
   };
 }
 
-function parseAmountMinor(rawObj: Record<string, unknown>, currency: string): number {
-  if (typeof rawObj.amount_minor === 'number' && Number.isFinite(rawObj.amount_minor)) {
+function parseAmountMinor(
+  rawObj: Record<string, unknown>,
+  currency: string
+): number {
+  if (
+    typeof rawObj.amount_minor === 'number' &&
+    Number.isFinite(rawObj.amount_minor)
+  ) {
     return Math.max(0, Math.round(rawObj.amount_minor));
   }
-  if (typeof rawObj.amount_cents === 'number' && Number.isFinite(rawObj.amount_cents)) {
+  if (
+    typeof rawObj.amount_cents === 'number' &&
+    Number.isFinite(rawObj.amount_cents)
+  ) {
     return Math.max(0, Math.round(rawObj.amount_cents));
   }
 
-  const rawAmount = rawObj.amount ?? rawObj.total_amount ?? rawObj.payment_amount ?? 0;
-  const numeric = typeof rawAmount === 'number' ? rawAmount : Number(rawAmount);
-  if (!Number.isFinite(numeric)) return 0;
-
+  const rawAmount =
+    rawObj.amount ?? rawObj.total_amount ?? rawObj.payment_amount ?? 0;
   const factor = ZERO_DECIMAL_CURRENCIES.has(currency.toUpperCase()) ? 1 : 100;
 
-  if (typeof rawAmount === 'string' && !rawAmount.includes('.')) {
-    return Math.max(0, Math.round(numeric));
+  if (typeof rawAmount === 'string') {
+    const trimmed = rawAmount.trim();
+    if (!trimmed) return 0;
+    const numeric = Number(trimmed);
+    if (!Number.isFinite(numeric)) return 0;
+    // Paystack sends minor units as integer strings; only scale decimal major amounts
+    return trimmed.includes('.')
+      ? Math.max(0, Math.round(numeric * factor))
+      : Math.max(0, Math.round(numeric));
   }
-  return Math.max(0, Math.round(numeric * factor));
+
+  if (typeof rawAmount === 'number' && Number.isFinite(rawAmount)) {
+    // If a fractional major amount is passed, scale by factor; if already an integer, treat as minor units
+    return Number.isInteger(rawAmount)
+      ? Math.max(0, Math.round(rawAmount))
+      : Math.max(0, Math.round(rawAmount * factor));
+  }
+
+  return 0;
 }
 
-function mapPayoneerFailureToNormalizedEvent(
+function mapPaystackFailureToNormalizedEvent(
   payload: Record<string, unknown>,
   rawBody: string,
   tenantId: string,
@@ -201,7 +243,10 @@ function mapPayoneerFailureToNormalizedEvent(
       : payload;
 
   const rawEventType = String(
-    payload.event_type ?? payload.type ?? payload.event ?? 'payoneer.payment_failed'
+    payload.event ??
+      payload.event_type ??
+      payload.type ??
+      'invoice.payment_failed'
   ).trim();
   const eventTypeLower = rawEventType.toLowerCase();
 
@@ -217,6 +262,7 @@ function mapPayoneerFailureToNormalizedEvent(
     eventTypeLower.includes('fail') ||
     eventTypeLower.includes('decline') ||
     eventTypeLower.includes('reject') ||
+    eventTypeLower.includes('not_renew') ||
     FAILURE_STATUSES.has(status);
 
   if (!isFailureEvent) {
@@ -224,9 +270,11 @@ function mapPayoneerFailureToNormalizedEvent(
   }
 
   const currency =
-    String(dataObj.currency ?? dataObj.currency_code ?? payload.currency ?? 'USD')
+    String(
+      dataObj.currency ?? dataObj.currency_code ?? payload.currency ?? 'ZAR'
+    )
       .trim()
-      .toUpperCase() || 'USD';
+      .toUpperCase() || 'ZAR';
   const amountMinor = parseAmountMinor(dataObj, currency);
 
   const externalReference = String(
@@ -250,30 +298,40 @@ function mapPayoneerFailureToNormalizedEvent(
       dataObj.event_id ??
       (externalReference
         ? `${eventTypeLower || 'event'}:${externalReference}:${status || 'failed'}`
-        : `payoneer:${fallbackDigest}`)
+        : `paystack:${fallbackDigest}`)
   );
 
   const resolvedReference = externalReference || externalEventId;
+
+  const customerObj =
+    typeof dataObj.customer === 'object' && dataObj.customer !== null
+      ? (dataObj.customer as Record<string, unknown>)
+      : null;
 
   const customerEmail =
     typeof dataObj.customer_email === 'string' && dataObj.customer_email.trim()
       ? dataObj.customer_email.trim()
       : typeof dataObj.email === 'string' && dataObj.email.trim()
         ? dataObj.email.trim()
-        : typeof dataObj.payee_email === 'string' && dataObj.payee_email.trim()
-          ? dataObj.payee_email.trim()
+        : typeof customerObj?.email === 'string' && customerObj.email.trim()
+          ? customerObj.email.trim()
           : null;
 
   const customerName =
     typeof dataObj.customer_name === 'string' && dataObj.customer_name.trim()
       ? dataObj.customer_name.trim()
-      : typeof dataObj.payee_name === 'string' && dataObj.payee_name.trim()
-        ? dataObj.payee_name.trim()
+      : typeof customerObj?.first_name === 'string' ||
+          typeof customerObj?.last_name === 'string'
+        ? [customerObj?.first_name, customerObj?.last_name]
+            .filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+            .join(' ')
+            .trim() || null
         : null;
 
   const customerExternalId =
-    typeof dataObj.payee_id === 'string' && dataObj.payee_id.trim()
-      ? dataObj.payee_id.trim()
+    typeof customerObj?.customer_code === 'string' &&
+    customerObj.customer_code.trim()
+      ? customerObj.customer_code.trim()
       : typeof dataObj.customer_id === 'string' && dataObj.customer_id.trim()
         ? dataObj.customer_id.trim()
         : typeof dataObj.account_id === 'string' && dataObj.account_id.trim()
@@ -281,28 +339,37 @@ function mapPayoneerFailureToNormalizedEvent(
           : null;
 
   const rawFailureCode =
-    typeof dataObj.failure_code === 'string' && dataObj.failure_code.trim()
-      ? dataObj.failure_code.trim()
-      : typeof dataObj.decline_code === 'string' && dataObj.decline_code.trim()
-        ? dataObj.decline_code.trim()
-        : typeof dataObj.result_code === 'string' && dataObj.result_code.trim()
-          ? dataObj.result_code.trim()
+    typeof dataObj.gateway_response === 'string' &&
+    dataObj.gateway_response.trim()
+      ? dataObj.gateway_response.trim()
+      : typeof dataObj.failure_code === 'string' &&
+          dataObj.failure_code.trim()
+        ? dataObj.failure_code.trim()
+        : typeof dataObj.decline_code === 'string' &&
+            dataObj.decline_code.trim()
+          ? dataObj.decline_code.trim()
           : typeof dataObj.code === 'string' && dataObj.code.trim()
             ? dataObj.code.trim()
             : status || null;
 
   const rawFailureMessage =
-    typeof dataObj.failure_reason === 'string' && dataObj.failure_reason.trim()
-      ? dataObj.failure_reason.trim()
-      : typeof dataObj.failure_message === 'string' && dataObj.failure_message.trim()
-        ? dataObj.failure_message.trim()
-        : typeof dataObj.reason === 'string' && dataObj.reason.trim()
-          ? dataObj.reason.trim()
-          : typeof dataObj.message === 'string' && dataObj.message.trim()
-            ? dataObj.message.trim()
-            : null;
+    typeof dataObj.gateway_response === 'string' &&
+    dataObj.gateway_response.trim()
+      ? dataObj.gateway_response.trim()
+      : typeof dataObj.failure_reason === 'string' &&
+          dataObj.failure_reason.trim()
+        ? dataObj.failure_reason.trim()
+        : typeof dataObj.failure_message === 'string' &&
+            dataObj.failure_message.trim()
+          ? dataObj.failure_message.trim()
+          : typeof dataObj.reason === 'string' && dataObj.reason.trim()
+            ? dataObj.reason.trim()
+            : typeof dataObj.message === 'string' && dataObj.message.trim()
+              ? dataObj.message.trim()
+              : null;
 
   const occurredAtRaw =
+    dataObj.paid_at ??
     dataObj.occurred_at ??
     dataObj.timestamp ??
     dataObj.created_at ??
@@ -315,7 +382,7 @@ function mapPayoneerFailureToNormalizedEvent(
     : parsedDate.toISOString();
 
   const normalizedReason = normalizeFailureReason(
-    'payoneer',
+    'paystack',
     rawFailureCode,
     rawFailureMessage
   );
@@ -324,7 +391,7 @@ function mapPayoneerFailureToNormalizedEvent(
     rawEventType,
     event: {
       tenantId,
-      provider: 'payoneer',
+      provider: 'paystack',
       mode,
       externalEventId,
       externalReference: resolvedReference,
@@ -350,7 +417,10 @@ export async function POST(req: Request) {
   try {
     payload = JSON.parse(rawBody) as Record<string, unknown>;
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
+    return NextResponse.json(
+      { error: 'Invalid JSON payload' },
+      { status: 400 }
+    );
   }
 
   const dataObj =
@@ -375,7 +445,7 @@ export async function POST(req: Request) {
   }
 
   const mode = resolveMode(payload, dataObj, req);
-  const { webhookSecret, disabled } = await resolvePayoneerSecret(
+  const { webhookSecret, disabled } = await resolvePaystackSecret(
     supabase,
     tenantId,
     mode
@@ -383,24 +453,27 @@ export async function POST(req: Request) {
 
   if (disabled) {
     return NextResponse.json(
-      { error: `Payoneer ${mode} connection is disabled for this workspace` },
+      { error: `Paystack ${mode} connection is disabled for this workspace` },
       { status: 403 }
     );
   }
 
   if (!webhookSecret) {
     return NextResponse.json(
-      { error: 'Payoneer webhook secret not configured' },
+      { error: 'Paystack webhook secret not configured' },
       { status: 400 }
     );
   }
 
-  const isValid = verifyHmacSha256(rawBody, signature, webhookSecret);
+  const isValid = verifyPaystackSignature(rawBody, signature, webhookSecret);
   if (!isValid) {
-    return NextResponse.json({ error: 'Invalid Payoneer signature' }, { status: 401 });
+    return NextResponse.json(
+      { error: 'Invalid Paystack signature' },
+      { status: 401 }
+    );
   }
 
-  const mapped = mapPayoneerFailureToNormalizedEvent(
+  const mapped = mapPaystackFailureToNormalizedEvent(
     payload,
     rawBody,
     tenantId,
@@ -418,7 +491,7 @@ export async function POST(req: Request) {
       .from('webhook_events')
       .select('id')
       .eq('tenant_id', tenantId)
-      .eq('provider', 'payoneer')
+      .eq('provider', 'paystack')
       .eq('mode', mode)
       .eq('external_event_id', normalizedEvent.externalEventId)
       .maybeSingle();
@@ -435,12 +508,12 @@ export async function POST(req: Request) {
       .from('webhook_events')
       .insert({
         tenant_id: tenantId,
-        provider: 'payoneer',
+        provider: 'paystack',
         mode,
         event_type: rawEventType,
         external_event_id: normalizedEvent.externalEventId,
         payload: payload as Json,
-        created_at: new Date().toISOString(),
+        signature_valid: true,
       })
       .select('id')
       .single();
@@ -452,12 +525,15 @@ export async function POST(req: Request) {
           duplicate: true,
         });
       }
-      console.error('Failed to record Payoneer webhook event:', webhookInsertError.message);
+      console.error(
+        'Failed to record Paystack webhook event:',
+        webhookInsertError.message
+      );
     }
 
     const ingestion = await ingestPaymentFailure(supabase, {
       tenantId,
-      provider: 'payoneer',
+      provider: 'paystack',
       mode,
       failure: normalizedEvent,
       webhookEventId: recordedEvent?.id ?? null,
@@ -468,11 +544,12 @@ export async function POST(req: Request) {
       webhookEventId: recordedEvent?.id ?? null,
       caseId: ingestion.caseId,
       failedInvoiceId: ingestion.failedInvoiceId,
-      recoveryToken: ingestion.recoveryToken,
     });
   } catch (err) {
-    const message =
-      err instanceof Error ? err.message : 'Failed to ingest Payoneer event';
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error('Paystack webhook ingestion error:', err);
+    return NextResponse.json(
+      { error: 'Failed to ingest Paystack event' },
+      { status: 500 }
+    );
   }
 }
