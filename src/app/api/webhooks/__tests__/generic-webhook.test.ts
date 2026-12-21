@@ -14,9 +14,9 @@ import {
 } from '../generic/secrets';
 import {
   handleGenericWebhookPost,
-  POST,
   type WebhookIngestDeps,
-} from '../generic/[tenantId]/route';
+} from '../generic/[tenantId]/handler';
+import { POST } from '../generic/[tenantId]/route';
 
 const { supabaseMaybeSingleMock, supabaseInsertMock, supabaseRpcMock } = vi.hoisted(() => ({
   supabaseMaybeSingleMock: vi.fn(async () => ({ data: null, error: null })),
