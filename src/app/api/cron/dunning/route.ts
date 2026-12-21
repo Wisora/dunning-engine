@@ -2,15 +2,18 @@ import { NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import type { Database } from '@/types/database.types';
 import { executeGatewayRetry } from '@/lib/dunning/retry-charge';
+import { processOutboxBatch } from '@/app/api/webhooks/outbox-worker';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
 const MAX_RETRY_ATTEMPTS = 4;
 const BATCH_LIMIT = 50;
+const OUTBOX_BATCH_SIZE = 50;
+const OUTBOX_LEASE_SECONDS = 300;
 
 function getServiceRoleClient() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? process.env.SUPABASE_URL;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!url || !serviceKey) {
     throw new Error('Missing Supabase URL or service role key');
@@ -49,6 +52,19 @@ export async function GET(req: Request) {
     const supabase = getServiceRoleClient();
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
+
+    // 0. Drain pending webhook outbox jobs before evaluating retries/expirations
+    const workerId =
+      process.env.VERCEL_DEPLOYMENT_ID ??
+      process.env.VERCEL_REGION ??
+      `cron-${process.pid}`;
+
+    const outbox = await processOutboxBatch(supabase, {
+      workerId,
+      batchSize: OUTBOX_BATCH_SIZE,
+      leaseSeconds: OUTBOX_LEASE_SECONDS,
+      nowMs: () => nowMs,
+    });
 
     // 1. Expire cases whose grace period has ended
     const { data: expiredCases, error: expiredSelectError } = await supabase
@@ -190,6 +206,7 @@ export async function GET(req: Request) {
     return NextResponse.json({
       ok: true,
       ranAt: nowIso,
+      outbox,
       expiredCount,
       retriedCount,
       recoveredCount,
