@@ -10,7 +10,7 @@ import {
 } from './schema';
 
 const DUNNING_CASE_COLUMNS =
-  'id, status, last_event_id, last_event_type, last_event_occurred_at, last_event_sequence';
+  'id, status, last_event_id, external_invoice_id, external_subscription_id, external_customer_id, attempt_count, recovered_amount_minor, mode';
 const MAX_BACKOFF_MS = 15 * 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const PG_UNIQUE_VIOLATION = '23505';
@@ -48,10 +48,22 @@ interface DunningCaseRow {
   id: string;
   status: DunningStatus;
   last_event_id: string | null;
-  last_event_type: GenericWebhookPayload['event_type'] | null;
-  last_event_occurred_at: string | null;
-  last_event_sequence: number | null;
+  external_invoice_id: string;
+  external_subscription_id: string | null;
+  external_customer_id: string | null;
+  attempt_count: number;
+  recovered_amount_minor: number;
+  mode: string;
 }
+
+interface PreviousWebhookEventRow {
+  event_type: string;
+  occurred_at: string | null;
+  received_at: string;
+  payload: unknown;
+}
+
+type WebhookLifecycleStatus = 'processed' | 'ignored_stale' | 'dead_letter';
 
 function resolveSubscriptionKey(payload: GenericWebhookPayload): string {
   return (
@@ -61,12 +73,38 @@ function resolveSubscriptionKey(payload: GenericWebhookPayload): string {
   );
 }
 
-function extractSequence(payload: GenericWebhookPayload): number | undefined {
-  const maybeSeq = (payload as { sequence?: unknown }).sequence;
-  if (typeof maybeSeq === 'number' && Number.isFinite(maybeSeq)) {
-    return maybeSeq;
+function resolveInvoiceKey(payload: GenericWebhookPayload): string {
+  return payload.payment.invoice_id ?? payload.payment.id;
+}
+
+function resolveGatewayMode(payload: GenericWebhookPayload): 'test' | 'live' {
+  const candidate = (payload as { mode?: unknown }).mode;
+  return candidate === 'live' ? 'live' : 'test';
+}
+
+function normalizeCurrency(currency: string | undefined): string {
+  const normalized = (currency ?? 'ZAR').trim().toUpperCase();
+  return /^[A-Z]{3}$/.test(normalized) ? normalized : 'ZAR';
+}
+
+function extractSequenceFromPayload(payload: unknown): number | undefined {
+  if (typeof payload !== 'object' || payload === null) {
+    return undefined;
   }
-  return payload.payment.attempt_number;
+  const record = payload as {
+    sequence?: unknown;
+    payment?: { attempt_number?: unknown };
+  };
+  if (typeof record.sequence === 'number' && Number.isFinite(record.sequence)) {
+    return record.sequence;
+  }
+  if (
+    typeof record.payment?.attempt_number === 'number' &&
+    Number.isFinite(record.payment.attempt_number)
+  ) {
+    return record.payment.attempt_number;
+  }
+  return undefined;
 }
 
 function computeBackoffIso(
@@ -79,18 +117,71 @@ function computeBackoffIso(
   return new Date(nowMs + delayMs).toISOString();
 }
 
+function mapDunningCaseStatus(nextStatus: DunningStatus): string {
+  switch (nextStatus) {
+    case 'healthy':
+      return 'recovered';
+    case 'past_due':
+      return 'open';
+    case 'canceled':
+      return 'canceled';
+    default:
+      return 'open';
+  }
+}
+
+async function loadPreviousEventRecord(
+  supabase: SupabaseClient,
+  tenantId: string,
+  lastEventId: string | null
+): Promise<DunningEventRecord | null> {
+  if (!lastEventId) {
+    return null;
+  }
+
+  const { data, error } = await supabase
+    .from('webhook_events')
+    .select('event_type, occurred_at, received_at, payload')
+    .eq('id', lastEventId)
+    .eq('tenant_id', tenantId)
+    .maybeSingle();
+
+  if (error || !data) {
+    return null;
+  }
+
+  const prev = data as PreviousWebhookEventRow;
+  const parsed = genericWebhookSchema.safeParse(prev.payload);
+  const eventType = (
+    parsed.success ? parsed.data.event_type : prev.event_type
+  ) as GenericWebhookPayload['event_type'];
+
+  return {
+    eventType,
+    occurredAt: prev.occurred_at ?? prev.received_at,
+    sequence: parsed.success
+      ? extractSequenceFromPayload(parsed.data)
+      : extractSequenceFromPayload(prev.payload),
+  };
+}
+
 async function loadOrCreateDunningCase(
   supabase: SupabaseClient,
   tenantId: string,
-  payload: GenericWebhookPayload
+  payload: GenericWebhookPayload,
+  nowIso: string
 ): Promise<DunningCaseRow> {
   const subscriptionId = resolveSubscriptionKey(payload);
+  const invoiceId = resolveInvoiceKey(payload);
+  const mode = resolveGatewayMode(payload);
 
   const { data: existing, error: selectError } = await supabase
     .from('dunning_cases')
     .select(DUNNING_CASE_COLUMNS)
     .eq('tenant_id', tenantId)
-    .eq('subscription_id', subscriptionId)
+    .eq('provider', 'generic')
+    .eq('mode', mode)
+    .eq('external_subscription_id', subscriptionId)
     .maybeSingle();
 
   if (selectError) {
@@ -100,14 +191,29 @@ async function loadOrCreateDunningCase(
     return existing as DunningCaseRow;
   }
 
+  const amountMinor = Math.max(0, Math.round(payload.payment.amount_minor ?? 0));
+  const attemptCount = Math.max(1, payload.payment.attempt_number ?? 1);
+
   const { data: inserted, error: insertError } = await supabase
     .from('dunning_cases')
     .insert({
       tenant_id: tenantId,
       provider: 'generic',
-      subscription_id: subscriptionId,
-      customer_external_id: payload.customer.external_id,
-      status: 'healthy' satisfies DunningStatus,
+      mode,
+      external_invoice_id: invoiceId,
+      external_subscription_id: subscriptionId,
+      external_customer_id: payload.customer.external_id ?? null,
+      customer_email: payload.customer.email ?? 'unknown@example.invalid',
+      customer_name: payload.customer.name ?? null,
+      amount_minor: amountMinor,
+      recovered_amount_minor: 0,
+      currency: normalizeCurrency(payload.payment.currency),
+      status: 'open',
+      attempt_count: attemptCount,
+      failure_code: payload.payment.failure?.code ?? null,
+      failure_reason: payload.payment.failure?.message ?? null,
+      created_at: nowIso,
+      updated_at: nowIso,
     })
     .select(DUNNING_CASE_COLUMNS)
     .single();
@@ -121,11 +227,15 @@ async function loadOrCreateDunningCase(
       .from('dunning_cases')
       .select(DUNNING_CASE_COLUMNS)
       .eq('tenant_id', tenantId)
-      .eq('subscription_id', subscriptionId)
+      .eq('provider', 'generic')
+      .eq('mode', mode)
+      .eq('external_subscription_id', subscriptionId)
       .single();
 
     if (raceError) {
-      throw new Error(`Failed to reload raced dunning_cases row: ${raceError.message}`);
+      throw new Error(
+        `Failed to reload raced dunning_cases row: ${raceError.message}`
+      );
     }
     return raced as DunningCaseRow;
   }
@@ -137,16 +247,35 @@ async function updateWebhookEventStatus(
   supabase: SupabaseClient,
   tenantId: string,
   webhookEventId: string,
-  status: 'processed' | 'ignored_stale' | 'dead_letter'
+  status: WebhookLifecycleStatus,
+  nowIso: string,
+  errorMessage?: string
 ): Promise<void> {
+  const patch: {
+    processing_status: WebhookLifecycleStatus;
+    status: WebhookLifecycleStatus;
+    processed_at: string;
+    error_message?: string;
+  } = {
+    processing_status: status,
+    status,
+    processed_at: nowIso,
+  };
+
+  if (errorMessage !== undefined) {
+    patch.error_message = errorMessage.slice(0, 1000);
+  }
+
   const { error } = await supabase
     .from('webhook_events')
-    .update({ status })
+    .update(patch)
     .eq('id', webhookEventId)
     .eq('tenant_id', tenantId);
 
   if (error) {
-    throw new Error(`webhook_events update (${status}) failed: ${error.message}`);
+    throw new Error(
+      `webhook_events update (${status}) failed: ${error.message}`
+    );
   }
 }
 
@@ -187,25 +316,29 @@ export async function processOutboxBatch(
     try {
       const parsed = genericWebhookSchema.safeParse(job.payload);
       if (!parsed.success) {
-        throw new Error(`Invalid stored webhook payload for event ${job.event_id}`);
+        throw new Error(
+          `Invalid stored webhook payload for event ${job.event_id}`
+        );
       }
 
       const payload = parsed.data;
-      const dunningCase = await loadOrCreateDunningCase(supabase, job.tenant_id, payload);
+      const dunningCase = await loadOrCreateDunningCase(
+        supabase,
+        job.tenant_id,
+        payload,
+        nowIso
+      );
 
-      const lastEvent: DunningEventRecord | null =
-        dunningCase.last_event_type && dunningCase.last_event_occurred_at
-          ? {
-              eventType: dunningCase.last_event_type,
-              occurredAt: dunningCase.last_event_occurred_at,
-              sequence: dunningCase.last_event_sequence ?? undefined,
-            }
-          : null;
+      const lastEvent = await loadPreviousEventRecord(
+        supabase,
+        job.tenant_id,
+        dunningCase.last_event_id
+      );
 
       const incomingEvent: DunningEventRecord = {
         eventType: payload.event_type,
         occurredAt: payload.occurred_at,
-        sequence: extractSequence(payload),
+        sequence: extractSequenceFromPayload(payload),
       };
 
       const transition = resolveDunningTransition(
@@ -215,29 +348,48 @@ export async function processOutboxBatch(
       );
 
       if (transition.accept) {
+        const mappedStatus = mapDunningCaseStatus(transition.nextStatus);
+        const amountMinor = Math.max(
+          0,
+          Math.round(payload.payment.amount_minor ?? 0)
+        );
+        const isRecovered = mappedStatus === 'recovered';
+
         const { error: caseUpdateError } = await supabase
           .from('dunning_cases')
           .update({
-            provider: 'generic',
-            status: transition.nextStatus,
+            status: mappedStatus,
             last_event_id: job.webhook_event_id,
-            last_event_type: payload.event_type,
-            last_event_occurred_at: payload.occurred_at,
-            last_event_sequence: incomingEvent.sequence ?? null,
+            external_invoice_id: resolveInvoiceKey(payload),
+            external_customer_id:
+              payload.customer.external_id ?? dunningCase.external_customer_id,
+            attempt_count: Math.max(
+              dunningCase.attempt_count,
+              payload.payment.attempt_number ?? 1
+            ),
+            failure_code: payload.payment.failure?.code ?? null,
+            failure_reason: payload.payment.failure?.message ?? null,
+            recovered_amount_minor: isRecovered
+              ? Math.max(dunningCase.recovered_amount_minor, amountMinor)
+              : dunningCase.recovered_amount_minor,
+            recovered_at: isRecovered ? nowIso : null,
             updated_at: nowIso,
           })
           .eq('id', dunningCase.id)
           .eq('tenant_id', job.tenant_id);
 
         if (caseUpdateError) {
-          throw new Error(`dunning_cases update failed: ${caseUpdateError.message}`);
+          throw new Error(
+            `dunning_cases update failed: ${caseUpdateError.message}`
+          );
         }
 
         await updateWebhookEventStatus(
           supabase,
           job.tenant_id,
           job.webhook_event_id,
-          'processed'
+          'processed',
+          nowIso
         );
       } else {
         summary.ignoredStale += 1;
@@ -245,7 +397,8 @@ export async function processOutboxBatch(
           supabase,
           job.tenant_id,
           job.webhook_event_id,
-          'ignored_stale'
+          'ignored_stale',
+          nowIso
         );
       }
 
@@ -258,10 +411,13 @@ export async function processOutboxBatch(
           last_error: null,
           updated_at: nowIso,
         })
-        .eq('id', job.job_id);
+        .eq('id', job.job_id)
+        .eq('locked_by', options.workerId);
 
       if (jobDoneError) {
-        throw new Error(`webhook_outbox_jobs completion failed: ${jobDoneError.message}`);
+        throw new Error(
+          `webhook_outbox_jobs completion failed: ${jobDoneError.message}`
+        );
       }
 
       summary.completed += 1;
@@ -280,7 +436,8 @@ export async function processOutboxBatch(
           last_error: message.slice(0, 1000),
           updated_at: nowIso,
         })
-        .eq('id', job.job_id);
+        .eq('id', job.job_id)
+        .eq('locked_by', options.workerId);
 
       if (jobFailError) {
         console.error('Failed to update outbox job failure state', {
@@ -296,12 +453,15 @@ export async function processOutboxBatch(
             supabase,
             job.tenant_id,
             job.webhook_event_id,
-            'dead_letter'
+            'dead_letter',
+            nowIso,
+            message
           );
         } catch (eventErr) {
           console.error('Failed to mark webhook event dead_letter', {
             webhookEventId: job.webhook_event_id,
-            error: eventErr instanceof Error ? eventErr.message : String(eventErr),
+            error:
+              eventErr instanceof Error ? eventErr.message : String(eventErr),
           });
         }
       } else {
