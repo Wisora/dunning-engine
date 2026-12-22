@@ -2,18 +2,25 @@ import { NextResponse } from 'next/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/server';
 import { invalidateTenantSecretCache } from '@/app/api/webhooks/generic/secrets';
-import type { Database } from '@/types/database.types';
+import type {
+  Database,
+  GatewayConnectionConfig,
+  Json,
+  Tables,
+  TablesInsert,
+  TablesUpdate,
+} from '@/types/database.types';
 import type { GatewayMode, GatewayProvider } from '@/lib/dunning/types';
 import type {
   GatewayConnectionFormState,
   SettingsGatewayProvider,
 } from './GatewaySettingsPanel';
 
-type TenantInsert = Database['public']['Tables']['tenants']['Insert'];
-type TenantUpdate = Database['public']['Tables']['tenants']['Update'];
-type TenantMemberInsert = Database['public']['Tables']['tenant_members']['Insert'];
-type GatewayConnectionInsert =
-  Database['public']['Tables']['tenant_gateway_connections']['Insert'];
+type TenantInsert = TablesInsert<'tenants'>;
+type TenantUpdate = TablesUpdate<'tenants'>;
+type TenantMemberInsert = TablesInsert<'tenant_members'>;
+type GatewayConnectionRow = Tables<'tenant_gateway_connections'>;
+type GatewayConnectionInsert = TablesInsert<'tenant_gateway_connections'>;
 
 const VALID_PROVIDERS = new Set<SettingsGatewayProvider>([
   'paystack',
@@ -23,17 +30,8 @@ const VALID_PROVIDERS = new Set<SettingsGatewayProvider>([
 ]);
 const VALID_MODES = new Set<GatewayMode>(['test', 'live']);
 
-interface GatewayConnectionRow {
-  id: string;
-  tenant_id: string;
-  provider: SettingsGatewayProvider;
-  mode: GatewayMode;
-  public_key: string | null;
-  secret_key: string | null;
-  webhook_secret: string | null;
-  status: string | null;
-  config: Record<string, unknown> | null;
-}
+const GATEWAY_SELECT_COLUMNS =
+  'id, tenant_id, provider, mode, public_key, secret_key, webhook_secret, status, is_enabled, config, created_at, updated_at, display_label, metadata, secret_key_ref, webhook_secret_ref' as const;
 
 function isEmailValue(value: string): boolean {
   return value.includes('@');
@@ -61,6 +59,10 @@ function buildTenantSlug(name: string): string {
   return `${prefix}-${suffix}`;
 }
 
+function hasOwnKey(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 function pickString(
   obj: Record<string, unknown>,
   keys: string[]
@@ -74,11 +76,47 @@ function pickString(
   return null;
 }
 
-function asConfigObject(value: unknown): Record<string, unknown> {
+function resolveClearableString(
+  primary: Record<string, unknown>,
+  primaryKeys: string[],
+  nested: Record<string, unknown>,
+  nestedKey: string,
+  existingConfig: GatewayConnectionConfig,
+  fallbackKey: keyof GatewayConnectionConfig
+): string | null {
+  for (const key of primaryKeys) {
+    if (hasOwnKey(primary, key)) {
+      const val = primary[key];
+      return typeof val === 'string' && val.trim() ? val.trim() : null;
+    }
+  }
+
+  if (hasOwnKey(nested, nestedKey)) {
+    const val = nested[nestedKey];
+    return typeof val === 'string' && val.trim() ? val.trim() : null;
+  }
+
+  const existing = existingConfig[fallbackKey];
+  return typeof existing === 'string' && existing.trim() ? existing.trim() : null;
+}
+
+function asConfigObject(value: Json | Record<string, unknown> | null | undefined): GatewayConnectionConfig {
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    return value as Record<string, unknown>;
+    return value as GatewayConnectionConfig;
   }
   return {};
+}
+
+function parseProvider(value: unknown): SettingsGatewayProvider | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase() as SettingsGatewayProvider;
+  return VALID_PROVIDERS.has(normalized) ? normalized : null;
+}
+
+function parseMode(value: unknown, fallback: GatewayMode | null = null): GatewayMode | null {
+  if (typeof value !== 'string') return fallback;
+  const normalized = value.trim().toLowerCase() as GatewayMode;
+  return VALID_MODES.has(normalized) ? normalized : null;
 }
 
 async function getAuthenticatedSupabase(req: Request) {
@@ -139,7 +177,11 @@ function getDbClient(
   return userClient;
 }
 
-function rowToFormState(row: GatewayConnectionRow): GatewayConnectionFormState {
+function rowToFormState(row: GatewayConnectionRow): GatewayConnectionFormState | null {
+  const provider = parseProvider(row.provider);
+  const mode = parseMode(row.mode);
+  if (!provider || !mode) return null;
+
   const cfg = asConfigObject(row.config);
   const rawPublicKey = (row.public_key ?? '').trim();
   const publicKeyIsEmail = isEmailValue(rawPublicKey);
@@ -159,8 +201,8 @@ function rowToFormState(row: GatewayConnectionRow): GatewayConnectionFormState {
       : '';
 
   return {
-    provider: row.provider,
-    mode: row.mode,
+    provider,
+    mode,
     publicKey: safePublicKey,
     secretKey: (row.secret_key ?? '').trim(),
     webhookSecret: (row.webhook_secret ?? '').trim(),
@@ -171,7 +213,7 @@ function rowToFormState(row: GatewayConnectionRow): GatewayConnectionFormState {
       typeof cfg.program_id === 'string' ? cfg.program_id.trim() : '',
     payoneerAccountRef:
       typeof cfg.account_ref === 'string' ? cfg.account_ref.trim() : '',
-    enabled: row.status !== 'disabled',
+    enabled: row.is_enabled,
     config: cfg,
   };
 }
@@ -221,9 +263,7 @@ export async function GET(req: Request) {
         .single(),
       db
         .from('tenant_gateway_connections')
-        .select(
-          'id, tenant_id, provider, mode, public_key, secret_key, webhook_secret, status, config'
-        )
+        .select(GATEWAY_SELECT_COLUMNS)
         .eq('tenant_id', membership.tenant_id),
     ]);
 
@@ -239,9 +279,10 @@ export async function GET(req: Request) {
   }
 
   const connections: Record<string, GatewayConnectionFormState> = {};
-  for (const rawRow of (rows ?? []) as unknown as GatewayConnectionRow[]) {
-    if (VALID_PROVIDERS.has(rawRow.provider) && VALID_MODES.has(rawRow.mode)) {
-      connections[`${rawRow.provider}:${rawRow.mode}`] = rowToFormState(rawRow);
+  for (const row of rows ?? []) {
+    const state = rowToFormState(row);
+    if (state) {
+      connections[`${state.provider}:${state.mode}`] = state;
     }
   }
 
@@ -402,17 +443,13 @@ export async function POST(req: Request) {
   }
 
   if (rawConn) {
-    const provider = String(rawConn.provider ?? '')
-      .trim()
-      .toLowerCase() as SettingsGatewayProvider;
-    const mode = String(rawConn.mode ?? 'test')
-      .trim()
-      .toLowerCase() as GatewayMode;
+    const provider = parseProvider(rawConn.provider);
+    const mode = parseMode(rawConn.mode, 'test');
 
-    if (!VALID_PROVIDERS.has(provider)) {
+    if (!provider) {
       return NextResponse.json({ error: 'Invalid gateway provider' }, { status: 400 });
     }
-    if (!VALID_MODES.has(mode)) {
+    if (!mode) {
       return NextResponse.json({ error: 'Invalid gateway mode' }, { status: 400 });
     }
 
@@ -425,33 +462,35 @@ export async function POST(req: Request) {
       .maybeSingle();
 
     const existingConfig = asConfigObject(existingConn?.config);
-    const incomingConfig = asConfigObject(rawConn.config);
+    const incomingConfig = asConfigObject(
+      rawConn.config as Json | Record<string, unknown> | null | undefined
+    );
 
-    const rawPublicKey =
-      pickString(rawConn, ['publicKey', 'public_key']) ?? '';
+    const rawPublicKey = pickString(rawConn, ['publicKey', 'public_key']) ?? '';
     const publicKeyIsEmail = isEmailValue(rawPublicKey);
     const publicKey = publicKeyIsEmail ? '' : rawPublicKey;
 
-    const secretKey =
-      pickString(rawConn, ['secretKey', 'secret_key']) ?? '';
+    const secretKey = pickString(rawConn, ['secretKey', 'secret_key']) ?? '';
     const webhookSecret =
       pickString(rawConn, ['webhookSecret', 'webhook_secret']) ?? '';
 
-    const previousWebhookSecret =
-      pickString(rawConn, [
-        'previousWebhookSecret',
-        'previous_webhook_secret',
-      ]) ??
-      pickString(incomingConfig, ['previous_webhook_secret']) ??
-      pickString(existingConfig, ['previous_webhook_secret']);
+    const previousWebhookSecret = resolveClearableString(
+      rawConn,
+      ['previousWebhookSecret', 'previous_webhook_secret'],
+      incomingConfig,
+      'previous_webhook_secret',
+      existingConfig,
+      'previous_webhook_secret'
+    );
 
-    const previousSecretExpiresAt =
-      pickString(rawConn, [
-        'previousSecretExpiresAt',
-        'previous_secret_expires_at',
-      ]) ??
-      pickString(incomingConfig, ['previous_secret_expires_at']) ??
-      pickString(existingConfig, ['previous_secret_expires_at']);
+    const previousSecretExpiresAt = resolveClearableString(
+      rawConn,
+      ['previousSecretExpiresAt', 'previous_secret_expires_at'],
+      incomingConfig,
+      'previous_secret_expires_at',
+      existingConfig,
+      'previous_secret_expires_at'
+    );
 
     if (
       previousSecretExpiresAt &&
@@ -505,7 +544,7 @@ export async function POST(req: Request) {
             ? 'active'
             : 'pending';
 
-    const upsertPayload = {
+    const upsertPayload: GatewayConnectionInsert = {
       tenant_id: membership.tenant_id,
       provider,
       mode,
@@ -524,14 +563,12 @@ export async function POST(req: Request) {
         previous_secret_expires_at: previousSecretExpiresAt,
       },
       updated_at: nowIso,
-    } as GatewayConnectionInsert;
+    };
 
     const { data: savedRow, error: gwError } = await db
       .from('tenant_gateway_connections')
       .upsert(upsertPayload, { onConflict: 'tenant_id,provider,mode' })
-      .select(
-        'id, tenant_id, provider, mode, public_key, secret_key, webhook_secret, status, config'
-      )
+      .select(GATEWAY_SELECT_COLUMNS)
       .single();
 
     if (gwError) {
@@ -543,7 +580,7 @@ export async function POST(req: Request) {
     return NextResponse.json({
       ok: true,
       tenantId: membership.tenant_id,
-      connection: rowToFormState(savedRow as unknown as GatewayConnectionRow),
+      connection: rowToFormState(savedRow),
     });
   }
 
