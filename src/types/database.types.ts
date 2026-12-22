@@ -78,6 +78,8 @@ export type Database = {
           provider: string
           recovered_amount_minor: number
           recovered_at: string | null
+          retry_locked_by: string | null
+          retry_locked_until: string | null
           status: string
           tenant_id: string
           updated_at: string
@@ -103,6 +105,8 @@ export type Database = {
           provider: string
           recovered_amount_minor?: number
           recovered_at?: string | null
+          retry_locked_by?: string | null
+          retry_locked_until?: string | null
           status?: string
           tenant_id: string
           updated_at?: string
@@ -127,6 +131,8 @@ export type Database = {
           provider?: string
           recovered_amount_minor?: number
           recovered_at?: string | null
+          retry_locked_by?: string | null
+          retry_locked_until?: string | null
           status?: string
           tenant_id?: string
           updated_at?: string
@@ -446,6 +452,31 @@ export type Database = {
           },
         ]
       }
+      tenant_webhook_secrets: {
+        Row: {
+          current_secret: string
+          previous_secret: string | null
+          previous_secret_expires_at: string | null
+          tenant_id: string
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          current_secret: string
+          previous_secret?: string | null
+          previous_secret_expires_at?: string | null
+          tenant_id: string
+          updated_at?: string
+        }
+        Update: {
+          current_secret?: string
+          previous_secret?: string | null
+          previous_secret_expires_at?: string | null
+          tenant_id?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
       tenants: {
         Row: {
           created_at: string
@@ -485,46 +516,58 @@ export type Database = {
       }
       webhook_events: {
         Row: {
+          created_at: string
           error_message: string | null
+          event_id: string | null
           event_type: string
           external_event_id: string
           id: string
           mode: string
+          occurred_at: string | null
           payload: NonNullable<Json>
           processed_at: string | null
           processing_status: string
           provider: string
           received_at: string
           signature_valid: boolean
+          status: string
           tenant_id: string
         }
         ComputedFields: never
         Insert: {
+          created_at?: string
           error_message?: string | null
+          event_id?: string | null
           event_type: string
           external_event_id: string
           id?: string
           mode?: string
+          occurred_at?: string | null
           payload: NonNullable<Json>
           processed_at?: string | null
           processing_status?: string
           provider: string
           received_at?: string
           signature_valid?: boolean
+          status?: string
           tenant_id: string
         }
         Update: {
+          created_at?: string
           error_message?: string | null
+          event_id?: string | null
           event_type?: string
           external_event_id?: string
           id?: string
           mode?: string
+          occurred_at?: string | null
           payload?: NonNullable<Json>
           processed_at?: string | null
           processing_status?: string
           provider?: string
           received_at?: string
           signature_valid?: boolean
+          status?: string
           tenant_id?: string
         }
         Relationships: [
@@ -533,6 +576,66 @@ export type Database = {
             columns: ["tenant_id"]
             isOneToOne: false
             referencedRelation: "tenants"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      webhook_outbox_jobs: {
+        Row: {
+          attempts: number
+          created_at: string
+          event_id: string
+          event_type: string
+          id: string
+          last_error: string | null
+          locked_at: string | null
+          locked_by: string | null
+          occurred_at: string
+          run_after: string
+          status: string
+          tenant_id: string
+          updated_at: string
+          webhook_event_id: string
+        }
+        ComputedFields: never
+        Insert: {
+          attempts?: number
+          created_at?: string
+          event_id: string
+          event_type: string
+          id?: string
+          last_error?: string | null
+          locked_at?: string | null
+          locked_by?: string | null
+          occurred_at: string
+          run_after?: string
+          status?: string
+          tenant_id: string
+          updated_at?: string
+          webhook_event_id: string
+        }
+        Update: {
+          attempts?: number
+          created_at?: string
+          event_id?: string
+          event_type?: string
+          id?: string
+          last_error?: string | null
+          locked_at?: string | null
+          locked_by?: string | null
+          occurred_at?: string
+          run_after?: string
+          status?: string
+          tenant_id?: string
+          updated_at?: string
+          webhook_event_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "webhook_outbox_jobs_webhook_event_id_fkey"
+            columns: ["webhook_event_id"]
+            isOneToOne: false
+            referencedRelation: "webhook_events"
             referencedColumns: ["id"]
           },
         ]
@@ -564,6 +667,63 @@ export type Database = {
       }
     }
     Functions: {
+      claim_due_dunning_cases: {
+        Args: {
+          p_lease_seconds?: number
+          p_limit?: number
+          p_now?: string
+          p_worker_id: string
+        }
+        Returns: {
+          amount_minor: number
+          attempt_count: number
+          created_at: string
+          currency: string
+          customer_email: string
+          customer_name: string | null
+          external_customer_id: string | null
+          external_invoice_id: string
+          external_subscription_id: string | null
+          failure_code: string | null
+          failure_reason: string | null
+          grace_expires_at: string | null
+          id: string
+          last_event_id: string | null
+          mode: string
+          next_retry_at: string | null
+          provider: string
+          recovered_amount_minor: number
+          recovered_at: string | null
+          retry_locked_by: string | null
+          retry_locked_until: string | null
+          status: string
+          tenant_id: string
+          updated_at: string
+        }[]
+        SetofOptions: {
+          from: "*"
+          to: "dunning_cases"
+          isOneToOne: false
+          isSetofReturn: true
+        }
+      }
+      claim_webhook_outbox_jobs: {
+        Args: {
+          p_batch_size?: number
+          p_lease_seconds?: number
+          p_worker_id: string
+        }
+        Returns: {
+          attempts: number
+          event_id: string
+          event_type: string
+          job_id: string
+          occurred_at: string
+          payload: Json
+          tenant_id: string
+          webhook_event_id: string
+        }[]
+      }
       get_recovery_invoice: {
         Args: { token_input: string }
         Returns: {
@@ -577,6 +737,20 @@ export type Database = {
           paystack_public_key: string
           status: string
           support_email: string
+        }[]
+      }
+      ingest_webhook_event: {
+        Args: {
+          p_event_id: string
+          p_event_type: string
+          p_occurred_at: string
+          p_payload: Json
+          p_tenant_id: string
+        }
+        Returns: {
+          inserted: boolean
+          outbox_job_id: string
+          webhook_event_id: string
         }[]
       }
     }
@@ -739,34 +913,3 @@ export const Constants = {
     },
   },
 } as const
-
-export type RecoveryStatus = Database["public"]["Enums"]["recovery_status"]
-export type RecoveryEventType = Database["public"]["Enums"]["recovery_event_type"]
-export type GatewayProvider = "paystack" | "stripe" | "payoneer" | "generic"
-export type GatewayMode = "test" | "live"
-export type TenantMemberRole = "owner" | "admin" | "member"
-
-export interface GatewayConnectionConfig {
-  account_email?: string | null
-  program_id?: string | null
-  account_ref?: string | null
-  previous_webhook_secret?: string | null
-  previous_secret_expires_at?: string | null
-  [key: string]: Json | undefined
-}
-
-export type TenantRow = Tables<"tenants">
-export type TenantInsert = TablesInsert<"tenants">
-export type TenantUpdate = TablesUpdate<"tenants">
-
-export type TenantGatewayConnectionRow = Tables<"tenant_gateway_connections">
-export type TenantGatewayConnectionInsert = TablesInsert<"tenant_gateway_connections">
-export type TenantGatewayConnectionUpdate = TablesUpdate<"tenant_gateway_connections">
-
-export type DunningCaseRow = Tables<"dunning_cases">
-export type DunningCaseInsert = TablesInsert<"dunning_cases">
-export type DunningCaseUpdate = TablesUpdate<"dunning_cases">
-
-export type WebhookEventRow = Tables<"webhook_events">
-export type WebhookEventInsert = TablesInsert<"webhook_events">
-export type WebhookEventUpdate = TablesUpdate<"webhook_events">

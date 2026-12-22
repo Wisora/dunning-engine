@@ -3,8 +3,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import { createClient } from '@supabase/supabase-js';
-import type { Database, RecoveryStatus } from '@/types/database.types';
+import type { Database, Enums } from '@/types/database.types';
 import { SiteFooter } from '@/components/SiteFooter';
+
+type RecoveryStatus = Enums<'recovery_status'>;
 
 const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
 const DEFAULT_SUPPORT_EMAIL = 'contact@wisorainnovations.com';
@@ -138,12 +140,13 @@ export default function PaymentRecoveryPage() {
 
         if (!mountedRef.current || requestId !== fetchSeqRef.current) return;
 
-        if (error || !data || data.length === 0) {
+        const rows = Array.isArray(data) ? data : [];
+        if (error || rows.length === 0) {
           setInvoice(null);
           return;
         }
 
-        const item = data[0] as InvoiceDetails;
+        const item = rows[0] as InvoiceDetails;
         setInvoice(item);
         if (item.status === 'recovered') {
           setIsSuccess(true);
@@ -345,10 +348,10 @@ export default function PaymentRecoveryPage() {
             </svg>
           </div>
           <h1 className="text-xl font-bold tracking-tight text-neutral-100 mb-2">
-            {invoice?.is_expired ? 'Recovery Link Expired' : 'Invalid Payment Link'}
+            {invoice ? 'Recovery Link Expired' : 'Invalid Payment Link'}
           </h1>
           <p className="text-sm text-neutral-400 leading-relaxed mb-6">
-            {invoice?.is_expired
+            {invoice
               ? 'This recovery link has expired for your security. Please request a new link or contact the billing team.'
               : 'This payment authorization link is invalid or no longer active. Check your email for the latest notification.'}
           </p>

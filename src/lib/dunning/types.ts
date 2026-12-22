@@ -1,6 +1,12 @@
-import type { GatewayMode, GatewayProvider } from '@/types/database.types';
+export type GatewayMode = 'test' | 'live';
 
-export type { GatewayMode, GatewayProvider };
+export type GatewayProvider =
+  | 'paystack'
+  | 'stripe'
+  | 'payoneer'
+  | 'generic'
+  | 'paddle'
+  | 'adyen';
 
 export type DunningCaseStatus =
   | 'pending'

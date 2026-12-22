@@ -4,7 +4,6 @@ import { createClient } from '@/lib/supabase/server';
 import { invalidateTenantSecretCache } from '@/app/api/webhooks/generic/secrets';
 import type {
   Database,
-  GatewayConnectionConfig,
   Json,
   Tables,
   TablesInsert,
@@ -21,6 +20,15 @@ type TenantUpdate = TablesUpdate<'tenants'>;
 type TenantMemberInsert = TablesInsert<'tenant_members'>;
 type GatewayConnectionRow = Tables<'tenant_gateway_connections'>;
 type GatewayConnectionInsert = TablesInsert<'tenant_gateway_connections'>;
+
+interface GatewayConnectionConfig {
+  account_email?: string | null;
+  program_id?: string | null;
+  account_ref?: string | null;
+  previous_webhook_secret?: string | null;
+  previous_secret_expires_at?: string | null;
+  [key: string]: unknown;
+}
 
 const VALID_PROVIDERS = new Set<SettingsGatewayProvider>([
   'paystack',
@@ -100,7 +108,9 @@ function resolveClearableString(
   return typeof existing === 'string' && existing.trim() ? existing.trim() : null;
 }
 
-function asConfigObject(value: Json | Record<string, unknown> | null | undefined): GatewayConnectionConfig {
+function asConfigObject(
+  value: Json | Record<string, unknown> | null | undefined
+): GatewayConnectionConfig {
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
     return value as GatewayConnectionConfig;
   }
@@ -113,7 +123,10 @@ function parseProvider(value: unknown): SettingsGatewayProvider | null {
   return VALID_PROVIDERS.has(normalized) ? normalized : null;
 }
 
-function parseMode(value: unknown, fallback: GatewayMode | null = null): GatewayMode | null {
+function parseMode(
+  value: unknown,
+  fallback: GatewayMode | null = null
+): GatewayMode | null {
   if (typeof value !== 'string') return fallback;
   const normalized = value.trim().toLowerCase() as GatewayMode;
   return VALID_MODES.has(normalized) ? normalized : null;
@@ -128,17 +141,21 @@ async function getAuthenticatedSupabase(req: Request) {
   const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim();
 
   if (token && supabaseUrl && supabaseAnonKey) {
-    const tokenClient = createSupabaseClient<Database>(supabaseUrl, supabaseAnonKey, {
-      global: {
-        headers: {
-          Authorization: `Bearer ${token}`,
+    const tokenClient = createSupabaseClient<Database>(
+      supabaseUrl,
+      supabaseAnonKey,
+      {
+        global: {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
         },
-      },
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-      },
-    });
+        auth: {
+          persistSession: false,
+          autoRefreshToken: false,
+        },
+      }
+    );
 
     const {
       data: { user },
@@ -177,7 +194,9 @@ function getDbClient(
   return userClient;
 }
 
-function rowToFormState(row: GatewayConnectionRow): GatewayConnectionFormState | null {
+function rowToFormState(
+  row: GatewayConnectionRow
+): GatewayConnectionFormState | null {
   const provider = parseProvider(row.provider);
   const mode = parseMode(row.mode);
   if (!provider || !mode) return null;
@@ -406,7 +425,11 @@ export async function POST(req: Request) {
     updated_at: nowIso,
   };
 
-  const incomingName = pickString(body, ['businessName', 'business_name', 'name']);
+  const incomingName = pickString(body, [
+    'businessName',
+    'business_name',
+    'name',
+  ]);
   if (incomingName) {
     tenantUpdate.name = incomingName;
   }
@@ -426,7 +449,10 @@ export async function POST(req: Request) {
     tenantUpdate.payout_email = body.payoutEmail.trim() || null;
   }
 
-  const incomingSupportEmail = pickString(body, ['supportEmail', 'support_email']);
+  const incomingSupportEmail = pickString(body, [
+    'supportEmail',
+    'support_email',
+  ]);
   if (incomingSupportEmail) {
     tenantUpdate.support_email = incomingSupportEmail;
   }
@@ -447,10 +473,16 @@ export async function POST(req: Request) {
     const mode = parseMode(rawConn.mode, 'test');
 
     if (!provider) {
-      return NextResponse.json({ error: 'Invalid gateway provider' }, { status: 400 });
+      return NextResponse.json(
+        { error: 'Invalid gateway provider' },
+        { status: 400 }
+      );
     }
     if (!mode) {
-      return NextResponse.json({ error: 'Invalid gateway mode' }, { status: 400 });
+      return NextResponse.json(
+        { error: 'Invalid gateway mode' },
+        { status: 400 }
+      );
     }
 
     const { data: existingConn } = await db
@@ -526,7 +558,8 @@ export async function POST(req: Request) {
         : null;
 
     const resolvedPublicKey = publicKey || existingPublicKeyClean || null;
-    const resolvedSecretKey = secretKey || existingConn?.secret_key?.trim() || null;
+    const resolvedSecretKey =
+      secretKey || existingConn?.secret_key?.trim() || null;
     const resolvedWebhookSecret =
       webhookSecret || existingConn?.webhook_secret?.trim() || null;
 
@@ -561,7 +594,7 @@ export async function POST(req: Request) {
         account_ref: accountRef,
         previous_webhook_secret: previousWebhookSecret,
         previous_secret_expires_at: previousSecretExpiresAt,
-      },
+      } as Json,
       updated_at: nowIso,
     };
 

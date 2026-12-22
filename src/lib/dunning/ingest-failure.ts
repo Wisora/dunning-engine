@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type { Database, Json, RecoveryEventType } from '@/types/database.types';
+import type { Database, Enums, Json } from '@/types/database.types';
 import type { GatewayMode, NormalizedPaymentFailureEvent } from '@/lib/dunning/types';
+
+export type RecoveryEventType = Enums<'recovery_event_type'>;
 
 export interface IngestPaymentFailureInput {
   tenantId: string;
@@ -19,6 +21,7 @@ export interface IngestPaymentFailureResult {
 }
 
 const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW']);
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 function readOptionalString(
   record: Record<string, unknown>,
@@ -34,7 +37,7 @@ function readOptionalString(
 }
 
 function minorToMajor(amountMinor: number, currency: string): number {
-  const factor = ZERO_DECIMAL_CURRENCIES.has(currency.toUpperCase()) ? 1 : 100;
+  const factor = ZERO_DECIMAL_CURRENCIES.has(currency) ? 1 : 100;
   return Number((amountMinor / factor).toFixed(2));
 }
 
@@ -48,6 +51,13 @@ function summarizeTokenForLog(token: string | null): Json {
       .digest('hex')
       .slice(0, 16),
   };
+}
+
+function asJsonRecord(value: Json | null | undefined): Record<string, Json> {
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    return value as Record<string, Json>;
+  }
+  return {};
 }
 
 export async function ingestPaymentFailure(
@@ -66,8 +76,9 @@ export async function ingestPaymentFailure(
 
   const now = new Date();
   const nowIso = now.toISOString();
+  const safeTtlDays = Math.max(1, tokenTtlDays);
   const tokenExpiresAt = new Date(
-    now.getTime() + Math.max(1, tokenTtlDays) * 24 * 60 * 60 * 1000
+    now.getTime() + safeTtlDays * MS_PER_DAY
   ).toISOString();
 
   const amountMinor = Math.max(
@@ -119,7 +130,7 @@ export async function ingestPaymentFailure(
       'failure_reason',
     ]) || 'Payment failed';
 
-  // 1. Find existing dunning case if externalInvoiceId is present
+  // 1. Upsert/update the active dunning case when an external invoice identifier is available.
   let existingCase: {
     id: string;
     attempt_count: number | null;
@@ -127,7 +138,7 @@ export async function ingestPaymentFailure(
   } | null = null;
 
   if (externalInvoiceId) {
-    const { data } = await supabase
+    const { data, error: lookupError } = await supabase
       .from('dunning_cases')
       .select('id, attempt_count, status')
       .eq('tenant_id', tenantId)
@@ -138,6 +149,11 @@ export async function ingestPaymentFailure(
       .limit(1)
       .maybeSingle();
 
+    if (lookupError) {
+      throw new Error(
+        `Failed to query dunning_cases: ${lookupError.message}`
+      );
+    }
     existingCase = data ?? null;
   }
 
@@ -158,7 +174,7 @@ export async function ingestPaymentFailure(
         customer_name: customerName,
         failure_code: failureCode,
         failure_reason: failureReason,
-        last_event_id: webhookEventId ?? null,
+        last_event_id: webhookEventId,
         updated_at: nowIso,
       })
       .eq('id', existingCase.id)
@@ -190,7 +206,7 @@ export async function ingestPaymentFailure(
         attempt_count: 1,
         failure_code: failureCode,
         failure_reason: failureReason,
-        last_event_id: webhookEventId ?? null,
+        last_event_id: webhookEventId,
         created_at: nowIso,
         updated_at: nowIso,
       })
@@ -206,34 +222,43 @@ export async function ingestPaymentFailure(
     caseId = insertedCase.id;
   }
 
-  // 2. Ensure a failed_invoices row exists with recovery_token and token_expires_at
+  // 2. Ensure a failed_invoices row exists with recovery_token and token_expires_at.
   let failedInvoiceId: string | null = null;
   let recoveryToken: string | null = null;
 
-  const existingInvoice = externalInvoiceId
-    ? (
-        await supabase
-          .from('failed_invoices')
-          .select(
-            'id, recovery_token, token_expires_at, status, attempt_count, metadata'
-          )
-          .eq('tenant_id', tenantId)
-          .eq('paystack_invoice_code', externalInvoiceId)
-          .order('created_at', { ascending: false })
-          .limit(1)
-          .maybeSingle()
-      ).data ?? null
-    : null;
+  let existingInvoice: {
+    id: string;
+    recovery_token: string | null;
+    token_expires_at: string | null;
+    status: string | null;
+    attempt_count: number | null;
+    metadata: Json | null;
+  } | null = null;
 
-  const baseMeta =
-    existingInvoice?.metadata &&
-    typeof existingInvoice.metadata === 'object' &&
-    !Array.isArray(existingInvoice.metadata)
-      ? (existingInvoice.metadata as Record<string, Json>)
-      : {};
+  if (externalInvoiceId) {
+    const { data, error: invoiceLookupError } = await supabase
+      .from('failed_invoices')
+      .select(
+        'id, recovery_token, token_expires_at, status, attempt_count, metadata'
+      )
+      .eq('tenant_id', tenantId)
+      .eq('paystack_invoice_code', externalInvoiceId)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (invoiceLookupError) {
+      console.error(
+        'Failed to query failed_invoices:',
+        invoiceLookupError.message
+      );
+    } else {
+      existingInvoice = data ?? null;
+    }
+  }
 
   const invoiceMetadata: Json = {
-    ...baseMeta,
+    ...asJsonRecord(existingInvoice?.metadata),
     dunning_case_id: caseId,
     provider,
     mode,
@@ -315,14 +340,14 @@ export async function ingestPaymentFailure(
     }
   }
 
-  // 3. Log ingestion event in recovery_logs using a valid RecoveryEventType
+  // 3. Log ingestion event in recovery_logs.
   if (failedInvoiceId) {
     const eventType: RecoveryEventType = 'card_update_attempted';
     const logPayload: Json = {
       caseId,
       failedInvoiceId,
       recoveryTokenMeta: summarizeTokenForLog(recoveryToken),
-      webhookEventId: webhookEventId ?? null,
+      webhookEventId,
       provider,
       mode,
       amountMinor,
