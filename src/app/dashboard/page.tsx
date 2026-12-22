@@ -249,13 +249,15 @@ export default function FounderDashboard() {
 
         if (settingsRes.ok) {
           const settingsJson = (await settingsRes.json()) as {
-            tenant?: WorkspaceTenant;
+            tenant?: WorkspaceTenant | null;
             connections?: Record<string, GatewayConnectionFormState>;
           };
+          if (settingsJson.connections) {
+            setGatewayConnections(settingsJson.connections);
+          }
           if (settingsJson.tenant) {
             resolvedTenant = settingsJson.tenant;
             setTenant(settingsJson.tenant);
-            setGatewayConnections(settingsJson.connections ?? {});
             setWorkspaceForm({
               businessName: settingsJson.tenant.name || '',
               defaultCurrency: normalizeCurrencyCode(settingsJson.tenant.default_currency),
@@ -746,6 +748,14 @@ export default function FounderDashboard() {
     }
   }, []);
 
+  const handleRefreshWorkspace = useCallback(async () => {
+    if (!session?.user?.id || !mountedRef.current) return;
+    const {
+      data: { session: latest },
+    } = await supabase.auth.getSession();
+    await fetchWorkspaceData(session.user.id, latest?.access_token ?? session.access_token);
+  }, [fetchWorkspaceData, session, supabase]);
+
   // ==========================================
   // VIEW: AUTH LOADING
   // ==========================================
@@ -1038,8 +1048,8 @@ export default function FounderDashboard() {
                     Complete Your Workspace Setup
                   </h2>
                   <p className="text-xs text-amber-300/80 mt-0.5">
-                    Configure Paystack, Stripe, or Payoneer gateway credentials in Settings to start
-                    logging failed payments.
+                    Configure Paystack, Stripe, Payoneer, or Generic HMAC credentials in Settings to
+                    start logging failed payments.
                   </p>
                 </div>
                 <button
@@ -1095,7 +1105,7 @@ export default function FounderDashboard() {
                 <div>
                   <h2 className="text-base font-semibold text-neutral-100">Dunning Cases Ledger</h2>
                   <p className="text-xs text-neutral-500">
-                    Multi-gateway payment recovery stream (Paystack, Stripe, Payoneer)
+                    Multi-gateway payment recovery stream (Paystack, Stripe, Payoneer &amp; Generic HMAC)
                   </p>
                 </div>
 
@@ -1124,9 +1134,7 @@ export default function FounderDashboard() {
                   {session?.user && (
                     <button
                       type="button"
-                      onClick={() =>
-                        void fetchWorkspaceData(session.user.id, session.access_token)
-                      }
+                      onClick={() => void handleRefreshWorkspace()}
                       disabled={dataLoading}
                       className="inline-flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-xs text-neutral-200 transition disabled:opacity-50"
                     >
@@ -1139,7 +1147,7 @@ export default function FounderDashboard() {
               {filteredCases.length === 0 ? (
                 <div className="p-12 text-center text-neutral-500 text-sm">
                   {cases.length === 0
-                    ? 'No failed payments logged yet. Webhook events received from Paystack, Stripe, or Payoneer will appear here.'
+                    ? 'No failed payments logged yet. Webhook events received from Paystack, Stripe, Payoneer, or Generic HMAC will appear here.'
                     : 'No dunning cases match your current search or status filter.'}
                 </div>
               ) : (
@@ -1476,10 +1484,11 @@ export default function FounderDashboard() {
             <div className="bg-white text-gray-900 rounded-2xl p-6 sm:p-8 shadow-sm">
               <div className="mb-4">
                 <h2 className="text-base font-semibold text-gray-900">
-                  Payment Gateways (Paystack, Stripe &amp; Payoneer)
+                  Payment Gateways (Paystack, Stripe, Payoneer &amp; Generic HMAC)
                 </h2>
                 <p className="text-xs text-gray-500">
-                  Save Test or Live credentials per provider and copy each tenant-scoped webhook URL.
+                  Save Test or Live credentials, stage zero-downtime secret rotations, and copy the
+                  tenant-scoped /api/webhooks/generic/&lt;tenantId&gt; endpoint.
                 </p>
               </div>
 
@@ -1488,17 +1497,7 @@ export default function FounderDashboard() {
                   key={tenant.id}
                   tenantId={tenant.id}
                   initialConnections={gatewayConnections}
-                  onSaved={async () => {
-                    if (session?.user?.id && mountedRef.current) {
-                      const {
-                        data: { session: latest },
-                      } = await supabase.auth.getSession();
-                      void fetchWorkspaceData(
-                        session.user.id,
-                        latest?.access_token ?? session.access_token
-                      );
-                    }
-                  }}
+                  onSaved={() => void handleRefreshWorkspace()}
                 />
               ) : (
                 <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800">

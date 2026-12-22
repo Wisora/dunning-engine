@@ -1,9 +1,13 @@
 import { NextResponse } from 'next/server';
 import { createClient as createSupabaseClient } from '@supabase/supabase-js';
 import { createClient } from '@/lib/supabase/server';
+import { invalidateTenantSecretCache } from '@/app/api/webhooks/generic/secrets';
 import type { Database } from '@/types/database.types';
 import type { GatewayMode, GatewayProvider } from '@/lib/dunning/types';
-import type { GatewayConnectionFormState } from './GatewaySettingsPanel';
+import type {
+  GatewayConnectionFormState,
+  SettingsGatewayProvider,
+} from './GatewaySettingsPanel';
 
 type TenantInsert = Database['public']['Tables']['tenants']['Insert'];
 type TenantUpdate = Database['public']['Tables']['tenants']['Update'];
@@ -11,13 +15,18 @@ type TenantMemberInsert = Database['public']['Tables']['tenant_members']['Insert
 type GatewayConnectionInsert =
   Database['public']['Tables']['tenant_gateway_connections']['Insert'];
 
-const VALID_PROVIDERS = new Set<GatewayProvider>(['paystack', 'stripe', 'payoneer']);
+const VALID_PROVIDERS = new Set<SettingsGatewayProvider>([
+  'paystack',
+  'stripe',
+  'payoneer',
+  'generic',
+]);
 const VALID_MODES = new Set<GatewayMode>(['test', 'live']);
 
 interface GatewayConnectionRow {
   id: string;
   tenant_id: string;
-  provider: GatewayProvider;
+  provider: SettingsGatewayProvider;
   mode: GatewayMode;
   public_key: string | null;
   secret_key: string | null;
@@ -28,6 +37,11 @@ interface GatewayConnectionRow {
 
 function isEmailValue(value: string): boolean {
   return value.includes('@');
+}
+
+function isValidIsoTimestamp(value: string): boolean {
+  if (!value) return true;
+  return Number.isFinite(Date.parse(value));
 }
 
 function normalizeCurrency(value: unknown, fallback = 'ZAR'): string {
@@ -58,6 +72,13 @@ function pickString(
     }
   }
   return null;
+}
+
+function asConfigObject(value: unknown): Record<string, unknown> {
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return {};
 }
 
 async function getAuthenticatedSupabase(req: Request) {
@@ -119,18 +140,23 @@ function getDbClient(
 }
 
 function rowToFormState(row: GatewayConnectionRow): GatewayConnectionFormState {
-  const cfg =
-    row.config && typeof row.config === 'object' && !Array.isArray(row.config)
-      ? row.config
-      : {};
+  const cfg = asConfigObject(row.config);
   const rawPublicKey = (row.public_key ?? '').trim();
   const publicKeyIsEmail = isEmailValue(rawPublicKey);
   const safePublicKey = publicKeyIsEmail ? '' : rawPublicKey;
 
   const configEmail =
     typeof cfg.account_email === 'string' ? cfg.account_email.trim() : '';
-  const fallbackEmail =
-    !configEmail && publicKeyIsEmail ? rawPublicKey : '';
+  const fallbackEmail = !configEmail && publicKeyIsEmail ? rawPublicKey : '';
+
+  const previousWebhookSecret =
+    typeof cfg.previous_webhook_secret === 'string'
+      ? cfg.previous_webhook_secret.trim()
+      : '';
+  const previousSecretExpiresAt =
+    typeof cfg.previous_secret_expires_at === 'string'
+      ? cfg.previous_secret_expires_at.trim()
+      : '';
 
   return {
     provider: row.provider,
@@ -138,6 +164,8 @@ function rowToFormState(row: GatewayConnectionRow): GatewayConnectionFormState {
     publicKey: safePublicKey,
     secretKey: (row.secret_key ?? '').trim(),
     webhookSecret: (row.webhook_secret ?? '').trim(),
+    previousWebhookSecret,
+    previousSecretExpiresAt,
     accountEmail: configEmail || fallbackEmail,
     payoneerProgramId:
       typeof cfg.program_id === 'string' ? cfg.program_id.trim() : '',
@@ -146,6 +174,14 @@ function rowToFormState(row: GatewayConnectionRow): GatewayConnectionFormState {
     enabled: row.status !== 'disabled',
     config: cfg,
   };
+}
+
+function safeInvalidateSecretCache(tenantId: string) {
+  try {
+    invalidateTenantSecretCache(tenantId);
+  } catch {
+    // Do not fail settings save if cache invalidation is unavailable in an environment.
+  }
 }
 
 export async function GET(req: Request) {
@@ -368,7 +404,7 @@ export async function POST(req: Request) {
   if (rawConn) {
     const provider = String(rawConn.provider ?? '')
       .trim()
-      .toLowerCase() as GatewayProvider;
+      .toLowerCase() as SettingsGatewayProvider;
     const mode = String(rawConn.mode ?? 'test')
       .trim()
       .toLowerCase() as GatewayMode;
@@ -384,23 +420,12 @@ export async function POST(req: Request) {
       .from('tenant_gateway_connections')
       .select('public_key, secret_key, webhook_secret, config')
       .eq('tenant_id', membership.tenant_id)
-      .eq('provider', provider)
+      .eq('provider', provider as GatewayProvider)
       .eq('mode', mode)
       .maybeSingle();
 
-    const existingConfig =
-      typeof existingConn?.config === 'object' &&
-      existingConn.config !== null &&
-      !Array.isArray(existingConn.config)
-        ? (existingConn.config as Record<string, unknown>)
-        : {};
-
-    const incomingConfig =
-      typeof rawConn.config === 'object' &&
-      rawConn.config !== null &&
-      !Array.isArray(rawConn.config)
-        ? (rawConn.config as Record<string, unknown>)
-        : {};
+    const existingConfig = asConfigObject(existingConn?.config);
+    const incomingConfig = asConfigObject(rawConn.config);
 
     const rawPublicKey =
       pickString(rawConn, ['publicKey', 'public_key']) ?? '';
@@ -411,6 +436,32 @@ export async function POST(req: Request) {
       pickString(rawConn, ['secretKey', 'secret_key']) ?? '';
     const webhookSecret =
       pickString(rawConn, ['webhookSecret', 'webhook_secret']) ?? '';
+
+    const previousWebhookSecret =
+      pickString(rawConn, [
+        'previousWebhookSecret',
+        'previous_webhook_secret',
+      ]) ??
+      pickString(incomingConfig, ['previous_webhook_secret']) ??
+      pickString(existingConfig, ['previous_webhook_secret']);
+
+    const previousSecretExpiresAt =
+      pickString(rawConn, [
+        'previousSecretExpiresAt',
+        'previous_secret_expires_at',
+      ]) ??
+      pickString(incomingConfig, ['previous_secret_expires_at']) ??
+      pickString(existingConfig, ['previous_secret_expires_at']);
+
+    if (
+      previousSecretExpiresAt &&
+      !isValidIsoTimestamp(previousSecretExpiresAt)
+    ) {
+      return NextResponse.json(
+        { error: 'Invalid previousSecretExpiresAt ISO timestamp' },
+        { status: 400 }
+      );
+    }
 
     const accountEmail =
       pickString(rawConn, ['accountEmail', 'account_email']) ??
@@ -442,15 +493,19 @@ export async function POST(req: Request) {
 
     const status = !enabled
       ? 'disabled'
-      : provider === 'payoneer'
-        ? programId || accountRef || resolvedWebhookSecret || accountEmail
+      : provider === 'generic'
+        ? resolvedWebhookSecret
           ? 'active'
           : 'pending'
-        : resolvedPublicKey && resolvedSecretKey
-          ? 'active'
-          : 'pending';
+        : provider === 'payoneer'
+          ? programId || accountRef || resolvedWebhookSecret || accountEmail
+            ? 'active'
+            : 'pending'
+          : resolvedPublicKey && resolvedSecretKey
+            ? 'active'
+            : 'pending';
 
-    const upsertPayload: GatewayConnectionInsert = {
+    const upsertPayload = {
       tenant_id: membership.tenant_id,
       provider,
       mode,
@@ -465,9 +520,11 @@ export async function POST(req: Request) {
         account_email: accountEmail,
         program_id: programId,
         account_ref: accountRef,
-      } as GatewayConnectionInsert['config'],
+        previous_webhook_secret: previousWebhookSecret,
+        previous_secret_expires_at: previousSecretExpiresAt,
+      },
       updated_at: nowIso,
-    };
+    } as GatewayConnectionInsert;
 
     const { data: savedRow, error: gwError } = await db
       .from('tenant_gateway_connections')
@@ -480,6 +537,8 @@ export async function POST(req: Request) {
     if (gwError) {
       return NextResponse.json({ error: gwError.message }, { status: 400 });
     }
+
+    safeInvalidateSecretCache(membership.tenant_id);
 
     return NextResponse.json({
       ok: true,

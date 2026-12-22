@@ -742,6 +742,31 @@ export const Constants = {
 
 export type RecoveryStatus = Database["public"]["Enums"]["recovery_status"]
 export type RecoveryEventType = Database["public"]["Enums"]["recovery_event_type"]
-export type GatewayProvider = "paystack" | "stripe" | "payoneer"
+export type GatewayProvider = "paystack" | "stripe" | "payoneer" | "generic"
 export type GatewayMode = "test" | "live"
 export type TenantMemberRole = "owner" | "admin" | "member"
+
+export interface GatewayConnectionConfig {
+  account_email?: string | null
+  program_id?: string | null
+  account_ref?: string | null
+  previous_webhook_secret?: string | null
+  previous_secret_expires_at?: string | null
+  [key: string]: Json | undefined
+}
+
+export type TenantRow = Tables<"tenants">
+export type TenantInsert = TablesInsert<"tenants">
+export type TenantUpdate = TablesUpdate<"tenants">
+
+export type TenantGatewayConnectionRow = Tables<"tenant_gateway_connections">
+export type TenantGatewayConnectionInsert = TablesInsert<"tenant_gateway_connections">
+export type TenantGatewayConnectionUpdate = TablesUpdate<"tenant_gateway_connections">
+
+export type DunningCaseRow = Tables<"dunning_cases">
+export type DunningCaseInsert = TablesInsert<"dunning_cases">
+export type DunningCaseUpdate = TablesUpdate<"dunning_cases">
+
+export type WebhookEventRow = Tables<"webhook_events">
+export type WebhookEventInsert = TablesInsert<"webhook_events">
+export type WebhookEventUpdate = TablesUpdate<"webhook_events">

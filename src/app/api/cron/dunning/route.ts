@@ -69,7 +69,7 @@ export async function GET(req: Request) {
     // 1. Expire cases whose grace period has ended
     const { data: expiredCases, error: expiredSelectError } = await supabase
       .from('dunning_cases')
-      .select('id')
+      .select('id, tenant_id')
       .in('status', ['pending', 'retrying'])
       .not('grace_expires_at', 'is', null)
       .lte('grace_expires_at', nowIso)
@@ -80,24 +80,30 @@ export async function GET(req: Request) {
     }
 
     let expiredCount = 0;
-    const expiredIds = (expiredCases ?? []).map((row) => row.id);
+    const expiredRows = expiredCases ?? [];
 
-    if (expiredIds.length > 0) {
-      const { data: updatedExpired, error: expireUpdateError } = await supabase
-        .from('dunning_cases')
-        .update({
-          status: 'failed',
-          next_retry_at: null,
-          updated_at: nowIso,
-        })
-        .in('id', expiredIds)
-        .select('id');
+    if (expiredRows.length > 0) {
+      const results = await Promise.all(
+        expiredRows.map((row) =>
+          supabase
+            .from('dunning_cases')
+            .update({
+              status: 'failed',
+              next_retry_at: null,
+              updated_at: nowIso,
+            })
+            .eq('id', row.id)
+            .eq('tenant_id', row.tenant_id)
+            .select('id')
+        )
+      );
 
-      if (expireUpdateError) {
-        return NextResponse.json({ error: expireUpdateError.message }, { status: 500 });
+      for (const res of results) {
+        if (res.error) {
+          return NextResponse.json({ error: res.error.message }, { status: 500 });
+        }
+        expiredCount += res.data?.length ?? 0;
       }
-
-      expiredCount = updatedExpired?.length ?? 0;
     }
 
     // 2. Process due retries for active 'retrying' cases
@@ -137,7 +143,8 @@ export async function GET(req: Request) {
             next_retry_at: null,
             updated_at: nowIso,
           })
-          .eq('id', c.id);
+          .eq('id', c.id)
+          .eq('tenant_id', c.tenant_id);
 
         if (failErr) {
           errors.push({ caseId: c.id, error: failErr.message });
@@ -170,7 +177,8 @@ export async function GET(req: Request) {
             next_retry_at: null,
             updated_at: nowIso,
           })
-          .eq('id', c.id);
+          .eq('id', c.id)
+          .eq('tenant_id', c.tenant_id);
 
         if (recoverErr) {
           errors.push({ caseId: c.id, error: recoverErr.message });
@@ -194,7 +202,8 @@ export async function GET(req: Request) {
           ...(retryOutcome.reason ? { failure_reason: retryOutcome.reason } : {}),
           updated_at: nowIso,
         })
-        .eq('id', c.id);
+        .eq('id', c.id)
+        .eq('tenant_id', c.tenant_id);
 
       if (retryUpdateErr) {
         errors.push({ caseId: c.id, error: retryUpdateErr.message });

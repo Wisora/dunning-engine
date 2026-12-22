@@ -13,6 +13,7 @@ const DUNNING_CASE_COLUMNS =
   'id, status, last_event_id, last_event_type, last_event_occurred_at, last_event_sequence';
 const MAX_BACKOFF_MS = 15 * 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
+const PG_UNIQUE_VIOLATION = '23505';
 
 export interface ClaimedOutboxJob {
   job_id: string;
@@ -103,6 +104,7 @@ async function loadOrCreateDunningCase(
     .from('dunning_cases')
     .insert({
       tenant_id: tenantId,
+      provider: 'generic',
       subscription_id: subscriptionId,
       customer_external_id: payload.customer.external_id,
       status: 'healthy' satisfies DunningStatus,
@@ -114,7 +116,7 @@ async function loadOrCreateDunningCase(
     return inserted as DunningCaseRow;
   }
 
-  if (insertError.code === '23505') {
+  if (insertError.code === PG_UNIQUE_VIOLATION) {
     const { data: raced, error: raceError } = await supabase
       .from('dunning_cases')
       .select(DUNNING_CASE_COLUMNS)
@@ -213,10 +215,10 @@ export async function processOutboxBatch(
       );
 
       if (transition.accept) {
-        // Preserves dunning_cases_last_event_id_fkey by pointing to webhook_events.id
         const { error: caseUpdateError } = await supabase
           .from('dunning_cases')
           .update({
+            provider: 'generic',
             status: transition.nextStatus,
             last_event_id: job.webhook_event_id,
             last_event_type: payload.event_type,

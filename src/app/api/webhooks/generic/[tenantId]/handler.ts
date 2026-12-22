@@ -65,8 +65,12 @@ function createServiceSupabaseClient(): SupabaseClient {
   });
 }
 
+// Fail closed in production unless explicitly opted in; allow in non-production unless disabled.
 const resolveTenantSecrets = createTenantSecretResolver(createServiceSupabaseClient, {
-  allowEnvFallback: process.env.ALLOW_ENV_WEBHOOK_SECRET_FALLBACK !== 'false',
+  allowEnvFallback:
+    process.env.ALLOW_ENV_WEBHOOK_SECRET_FALLBACK === 'true' ||
+    (process.env.NODE_ENV !== 'production' &&
+      process.env.ALLOW_ENV_WEBHOOK_SECRET_FALLBACK !== 'false'),
 });
 
 async function persistAndEnqueueEventWithRpc(
@@ -151,7 +155,7 @@ export const defaultDeps: WebhookIngestDeps = {
       .from('webhook_events')
       .select('id')
       .eq('tenant_id', tenantId)
-      .eq('event_id', eventId)
+      .eq('external_event_id', eventId)
       .maybeSingle();
 
     if (error) {
@@ -177,7 +181,6 @@ export async function handleGenericWebhookPost(
   const { tenantId } = await context.params;
   const normalizedTenantId = tenantId.trim();
   if (!normalizedTenantId || !UUID_REGEX.test(normalizedTenantId)) {
-    // Generic 401 prevents tenant-existence and UUID-format probing
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 

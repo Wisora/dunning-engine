@@ -1,10 +1,14 @@
-'use client';
-
 import Link from 'next/link';
 
 interface SiteFooterProps {
   compact?: boolean;
 }
+
+const LEGAL_LINKS = [
+  { href: '/terms', compactLabel: 'Terms', fullLabel: 'Terms & Conditions' },
+  { href: '/privacy', compactLabel: 'Privacy', fullLabel: 'Privacy Policy' },
+  { href: '/refund', compactLabel: 'Refunds', fullLabel: 'Refund & Cancellation Policy' },
+] as const;
 
 export function SiteFooter({ compact = false }: SiteFooterProps) {
   const year = new Date().getFullYear();
@@ -32,17 +36,20 @@ export function SiteFooter({ compact = false }: SiteFooterProps) {
             </a>
           </span>
 
-          <div className="flex flex-wrap items-center gap-4 font-mono text-[11px] text-neutral-400">
-            <Link href="/terms" className="transition hover:text-indigo-400">
-              Terms
-            </Link>
-            <Link href="/privacy" className="transition hover:text-indigo-400">
-              Privacy
-            </Link>
-            <Link href="/refund" className="transition hover:text-indigo-400">
-              Refunds
-            </Link>
-          </div>
+          <nav
+            aria-label="Legal"
+            className="flex flex-wrap items-center gap-4 font-mono text-[11px] text-neutral-400"
+          >
+            {LEGAL_LINKS.map((link) => (
+              <Link
+                key={link.href}
+                href={link.href}
+                className="transition hover:text-indigo-400"
+              >
+                {link.compactLabel}
+              </Link>
+            ))}
+          </nav>
         </div>
       </footer>
     );
@@ -60,7 +67,7 @@ export function SiteFooter({ compact = false }: SiteFooterProps) {
               </span>
             </div>
             <p className="text-xs text-neutral-500">
-              Automated failed-payment recovery, customer recovery links, and multi-tier billing.
+              Global failed-payment recovery, signed webhooks, hosted recovery links, and multi-gateway dunning.
             </p>
           </div>
 
@@ -91,18 +98,21 @@ export function SiteFooter({ compact = false }: SiteFooterProps) {
         </div>
 
         <div className="flex flex-col items-center justify-between gap-3 border-t border-neutral-800/60 pt-5 font-mono text-[11px] text-neutral-500 sm:flex-row">
-          <div className="flex flex-wrap justify-center gap-6 sm:justify-start">
-            <Link href="/terms" className="transition hover:text-indigo-400">
-              Terms &amp; Conditions
-            </Link>
-            <Link href="/privacy" className="transition hover:text-indigo-400">
-              Privacy Policy
-            </Link>
-            <Link href="/refund" className="transition hover:text-indigo-400">
-              Refund &amp; Cancellation Policy
-            </Link>
-          </div>
-          <span>ZAR &amp; USD · Powered by Paystack &amp; Supabase</span>
+          <nav
+            aria-label="Legal"
+            className="flex flex-wrap justify-center gap-6 sm:justify-start"
+          >
+            {LEGAL_LINKS.map((link) => (
+              <Link
+                key={link.href}
+                href={link.href}
+                className="transition hover:text-indigo-400"
+              >
+                {link.fullLabel}
+              </Link>
+            ))}
+          </nav>
+          <span>Multi-currency · Paystack, Stripe, Payoneer &amp; Generic HMAC · Supabase</span>
         </div>
       </div>
     </footer>

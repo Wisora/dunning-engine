@@ -4,12 +4,16 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createClient } from '@/lib/supabase/client';
 import type { GatewayMode, GatewayProvider } from '@/lib/dunning/types';
 
+export type SettingsGatewayProvider = GatewayProvider | 'generic';
+
 export interface GatewayConnectionFormState {
-  provider: GatewayProvider;
+  provider: SettingsGatewayProvider;
   mode: GatewayMode;
   publicKey: string;
   secretKey: string;
   webhookSecret: string;
+  previousWebhookSecret?: string;
+  previousSecretExpiresAt?: string;
   accountEmail?: string;
   payoneerProgramId: string;
   payoneerAccountRef: string;
@@ -24,45 +28,75 @@ interface Props {
   onSaved?: () => void;
 }
 
-const PROVIDERS: { id: GatewayProvider; label: string; summary: string }[] = [
+const PROVIDERS: readonly { id: SettingsGatewayProvider; label: string; summary: string }[] = [
   { id: 'paystack', label: 'Paystack', summary: 'African card, bank & mobile money collections' },
   { id: 'stripe', label: 'Stripe', summary: 'Global cards, subscriptions & invoices' },
   { id: 'payoneer', label: 'Payoneer', summary: 'Cross-border B2B & international payouts/collections' },
+  {
+    id: 'generic',
+    label: 'Generic HMAC',
+    summary: 'Global custom/regional PSPs via HMAC-SHA256 & signed headers',
+  },
 ];
 
-const MODES: GatewayMode[] = ['test', 'live'];
+const MODES: readonly GatewayMode[] = ['test', 'live'];
 
 function isEmailValue(value: string): boolean {
   return value.includes('@');
 }
 
+function asTrimmedString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function normalizeBaseUrl(raw?: string): string {
+  const fallback =
+    typeof window !== 'undefined'
+      ? window.location.origin
+      : 'https://dunningengine.wisorainnovations.com';
+  const candidate = (raw ?? '').trim() || fallback;
+  return candidate.replace(/\/+$/, '');
+}
+
+function isValidIsoTimestamp(value: string): boolean {
+  if (!value) return true;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed);
+}
+
 function normalizeConnection(
   raw: GatewayConnectionFormState | undefined,
-  provider: GatewayProvider,
+  provider: SettingsGatewayProvider,
   mode: GatewayMode
 ): GatewayConnectionFormState {
   const cfg = raw?.config && typeof raw.config === 'object' ? raw.config : {};
-  const rawPublicKey = (raw?.publicKey ?? '').trim();
+  const rawPublicKey = asTrimmedString(raw?.publicKey);
   const publicKeyIsEmail = isEmailValue(rawPublicKey);
   const safePublicKey = publicKeyIsEmail ? '' : rawPublicKey;
 
-  const configEmail = typeof cfg.account_email === 'string' ? cfg.account_email.trim() : '';
-  const explicitEmail = (raw?.accountEmail ?? '').trim();
+  const configEmail = asTrimmedString(cfg.account_email);
+  const explicitEmail = asTrimmedString(raw?.accountEmail);
   const emailFromPublicField = publicKeyIsEmail ? rawPublicKey : '';
+
+  const previousSecret =
+    asTrimmedString(raw?.previousWebhookSecret) || asTrimmedString(cfg.previous_webhook_secret);
+  const expiresAt =
+    asTrimmedString(raw?.previousSecretExpiresAt) ||
+    asTrimmedString(cfg.previous_secret_expires_at);
 
   return {
     provider,
     mode,
     publicKey: safePublicKey,
-    secretKey: (raw?.secretKey ?? '').trim(),
-    webhookSecret: (raw?.webhookSecret ?? '').trim(),
+    secretKey: asTrimmedString(raw?.secretKey),
+    webhookSecret: asTrimmedString(raw?.webhookSecret),
+    previousWebhookSecret: previousSecret,
+    previousSecretExpiresAt: expiresAt,
     accountEmail: explicitEmail || configEmail || emailFromPublicField,
     payoneerProgramId:
-      (raw?.payoneerProgramId ??
-        (typeof cfg.program_id === 'string' ? cfg.program_id : '')).trim(),
+      asTrimmedString(raw?.payoneerProgramId) || asTrimmedString(cfg.program_id),
     payoneerAccountRef:
-      (raw?.payoneerAccountRef ??
-        (typeof cfg.account_ref === 'string' ? cfg.account_ref : '')).trim(),
+      asTrimmedString(raw?.payoneerAccountRef) || asTrimmedString(cfg.account_ref),
     enabled: raw?.enabled ?? true,
     config: cfg,
   };
@@ -76,8 +110,10 @@ export default function GatewaySettingsPanel({
 }: Props) {
   const supabase = useMemo(() => createClient(), []);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const dirtyKeysRef = useRef<Set<string>>(new Set());
 
-  const [provider, setProvider] = useState<GatewayProvider>('paystack');
+  const [provider, setProvider] = useState<SettingsGatewayProvider>('paystack');
   const [mode, setMode] = useState<GatewayMode>('test');
   const [connections, setConnections] =
     useState<Record<string, GatewayConnectionFormState>>(initialConnections);
@@ -86,28 +122,46 @@ export default function GatewaySettingsPanel({
   const [message, setMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
-    setConnections(initialConnections);
-    setMessage(null);
-  }, [initialConnections, tenantId]);
-
-  useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current) {
         clearTimeout(copyTimerRef.current);
       }
     };
   }, []);
 
-  const key = `${provider}:${mode}`;
-  const current = normalizeConnection(connections[key], provider, mode);
+  // Merge server props without clobbering tabs the user has edited locally.
+  useEffect(() => {
+    dirtyKeysRef.current.clear();
+    setConnections(initialConnections);
+    setMessage(null);
+  }, [tenantId]);
 
-  const resolvedBaseUrl =
-    baseUrl?.trim() ||
-    (typeof window !== 'undefined'
-      ? window.location.origin
-      : 'https://dunningengine.wisorainnovations.com');
+  useEffect(() => {
+    setConnections((prev) => {
+      const next: Record<string, GatewayConnectionFormState> = { ...prev };
+      for (const [k, incoming] of Object.entries(initialConnections)) {
+        if (!dirtyKeysRef.current.has(k)) {
+          next[k] = incoming;
+        }
+      }
+      return next;
+    });
+  }, [initialConnections]);
 
-  const webhookUrl = `${resolvedBaseUrl}/api/webhooks/${provider}?tenantId=${encodeURIComponent(
+  const activeKey = `${provider}:${mode}`;
+  const current = useMemo(
+    () => normalizeConnection(connections[activeKey], provider, mode),
+    [connections, activeKey, provider, mode]
+  );
+
+  const activeProviderMeta = useMemo(
+    () => PROVIDERS.find((p) => p.id === provider),
+    [provider]
+  );
+
+  const webhookUrl = `${normalizeBaseUrl(baseUrl)}/api/webhooks/generic/${encodeURIComponent(
     tenantId
   )}`;
 
@@ -117,11 +171,12 @@ export default function GatewaySettingsPanel({
   ) {
     if (field === 'publicKey' && typeof value === 'string' && isEmailValue(value)) {
       const trimmedEmail = value.trim();
+      dirtyKeysRef.current.add(activeKey);
       setConnections((prev) => {
-        const base = normalizeConnection(prev[key], provider, mode);
+        const base = normalizeConnection(prev[activeKey], provider, mode);
         return {
           ...prev,
-          [key]: {
+          [activeKey]: {
             ...base,
             provider,
             mode,
@@ -138,12 +193,13 @@ export default function GatewaySettingsPanel({
     }
 
     setMessage((prev) => (prev?.type === 'err' ? null : prev));
+    dirtyKeysRef.current.add(activeKey);
 
     setConnections((prev) => {
-      const base = normalizeConnection(prev[key], provider, mode);
+      const base = normalizeConnection(prev[activeKey], provider, mode);
       return {
         ...prev,
-        [key]: {
+        [activeKey]: {
           ...base,
           provider,
           mode,
@@ -164,7 +220,7 @@ export default function GatewaySettingsPanel({
         clearTimeout(copyTimerRef.current);
       }
       copyTimerRef.current = setTimeout(() => {
-        setCopiedWebhook(false);
+        if (mountedRef.current) setCopiedWebhook(false);
       }, 2000);
     } catch {
       setMessage({ type: 'err', text: 'Could not copy webhook URL to clipboard.' });
@@ -175,27 +231,33 @@ export default function GatewaySettingsPanel({
     e.preventDefault();
     if (saving) return;
 
-    setSaving(true);
-    setMessage(null);
-
     const trimmedPublicKey = current.publicKey.trim();
-    const cleanPublicKey = isEmailValue(trimmedPublicKey) ? '' : trimmedPublicKey;
     const cleanSecretKey = current.secretKey.trim();
     const cleanWebhookSecret = current.webhookSecret.trim();
-    const cleanAccountEmail =
-      (current.accountEmail ?? '').trim() ||
-      (isEmailValue(trimmedPublicKey) ? trimmedPublicKey : '');
+    const cleanPreviousWebhookSecret = (current.previousWebhookSecret ?? '').trim();
+    const cleanPreviousSecretExpiresAt = (current.previousSecretExpiresAt ?? '').trim();
+    const cleanAccountEmail = (current.accountEmail ?? '').trim();
     const cleanProgramId = current.payoneerProgramId.trim();
     const cleanAccountRef = current.payoneerAccountRef.trim();
 
     if (isEmailValue(trimmedPublicKey)) {
-      setSaving(false);
       setMessage({
         type: 'err',
         text: 'Public Key cannot be an email address. Enter your API public key in Public Key and keep emails in Account Email.',
       });
       return;
     }
+
+    if (!isValidIsoTimestamp(cleanPreviousSecretExpiresAt)) {
+      setMessage({
+        type: 'err',
+        text: 'Previous Secret Expires At must be a valid ISO timestamp (e.g. 2026-12-22T18:00:00Z).',
+      });
+      return;
+    }
+
+    setSaving(true);
+    setMessage(null);
 
     try {
       let {
@@ -208,13 +270,17 @@ export default function GatewaySettingsPanel({
       }
 
       if (!session?.access_token) {
-        setSaving(false);
-        setMessage({
-          type: 'err',
-          text: 'Session expired or missing. Please sign in again and retry saving.',
-        });
+        if (mountedRef.current) {
+          setMessage({
+            type: 'err',
+            text: 'Session expired or missing. Please sign in again and retry saving.',
+          });
+        }
         return;
       }
+
+      const baseConfig =
+        current.config && typeof current.config === 'object' ? current.config : {};
 
       const res = await fetch('/api/settings', {
         method: 'POST',
@@ -229,16 +295,20 @@ export default function GatewaySettingsPanel({
             provider,
             mode,
             accountEmail: cleanAccountEmail || null,
-            publicKey: cleanPublicKey,
+            publicKey: trimmedPublicKey,
             secretKey: cleanSecretKey,
             webhookSecret: cleanWebhookSecret,
+            previousWebhookSecret: cleanPreviousWebhookSecret || null,
+            previousSecretExpiresAt: cleanPreviousSecretExpiresAt || null,
             enabled: current.enabled,
             status: current.enabled ? 'active' : 'disabled',
             config: {
-              ...(current.config ?? {}),
+              ...baseConfig,
               account_email: cleanAccountEmail || null,
               program_id: cleanProgramId || null,
               account_ref: cleanAccountRef || null,
+              previous_webhook_secret: cleanPreviousWebhookSecret || null,
+              previous_secret_expires_at: cleanPreviousSecretExpiresAt || null,
             },
           },
         }),
@@ -249,6 +319,8 @@ export default function GatewaySettingsPanel({
         connection?: GatewayConnectionFormState;
       };
 
+      if (!mountedRef.current) return;
+
       if (!res.ok) {
         setMessage({
           type: 'err',
@@ -257,34 +329,51 @@ export default function GatewaySettingsPanel({
               ? 'Session expired or missing. Please sign in again and retry saving.'
               : data.error || 'Error saving gateway connection',
         });
-      } else {
-        if (data.connection) {
-          setConnections((prev) => ({
-            ...prev,
-            [key]: normalizeConnection(data.connection, provider, mode),
-          }));
-        }
-        setMessage({
-          type: 'ok',
-          text: `Saved ${provider.toUpperCase()} (${mode}) connection settings — configuration saved.`,
-        });
-        try {
-          onSaved?.();
-        } catch {
-          // Keep save confirmation visible even if parent refresh fails
-        }
+        return;
+      }
+
+      dirtyKeysRef.current.delete(activeKey);
+
+      if (data.connection) {
+        const merged = normalizeConnection(data.connection, provider, mode);
+        setConnections((prev) => ({
+          ...prev,
+          [activeKey]: {
+            ...merged,
+            // Preserve local secrets if API returns masked/empty values.
+            secretKey: merged.secretKey || cleanSecretKey,
+            webhookSecret: merged.webhookSecret || cleanWebhookSecret,
+            previousWebhookSecret:
+              merged.previousWebhookSecret || cleanPreviousWebhookSecret,
+          },
+        }));
+      }
+
+      setMessage({
+        type: 'ok',
+        text: `Saved ${provider.toUpperCase()} (${mode}) connection settings — configuration saved.`,
+      });
+
+      try {
+        onSaved?.();
+      } catch {
+        // Keep save confirmation visible even if parent refresh fails
       }
     } catch {
-      setMessage({ type: 'err', text: 'Network error while saving gateway settings.' });
+      if (mountedRef.current) {
+        setMessage({ type: 'err', text: 'Network error while saving gateway settings.' });
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   }
 
   return (
     <form onSubmit={handleSave} className="space-y-6 rounded-xl border p-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex gap-2" role="tablist" aria-label="Payment Providers">
+        <div className="flex flex-wrap gap-2" role="tablist" aria-label="Payment Providers">
           {PROVIDERS.map((p) => {
             const active = p.id === provider;
             return (
@@ -327,7 +416,7 @@ export default function GatewaySettingsPanel({
       </div>
 
       <p className="text-sm text-gray-600">
-        {PROVIDERS.find((p) => p.id === provider)?.summary} — configuring <strong>{mode}</strong> mode.
+        {activeProviderMeta?.summary} — configuring <strong>{mode}</strong> mode.
       </p>
 
       <div className="grid gap-4 sm:grid-cols-2">
@@ -365,7 +454,7 @@ export default function GatewaySettingsPanel({
                 type="text"
                 inputMode="text"
                 autoComplete="off"
-                value={isEmailValue(current.publicKey) ? '' : current.publicKey}
+                value={current.publicKey}
                 onChange={(e) => updateField('publicKey', e.target.value)}
                 placeholder={mode === 'test' ? 'pk_test_...' : 'pk_live_...'}
                 className="w-full rounded-lg border px-3 py-2 text-sm"
@@ -392,16 +481,16 @@ export default function GatewaySettingsPanel({
           </>
         )}
 
-        {provider === 'stripe' && (
+        {(provider === 'stripe' || provider === 'generic') && (
           <div className="sm:col-span-2">
             <label
-              htmlFor={`gateway-webhook-secret-stripe-${mode}`}
+              htmlFor={`gateway-webhook-secret-${provider}-${mode}`}
               className="block text-sm font-medium mb-1"
             >
               Webhook Signing Secret ({mode})
             </label>
             <input
-              id={`gateway-webhook-secret-stripe-${mode}`}
+              id={`gateway-webhook-secret-${provider}-${mode}`}
               type="password"
               autoComplete="off"
               value={current.webhookSecret}
@@ -467,10 +556,55 @@ export default function GatewaySettingsPanel({
             </div>
           </>
         )}
+
+        <div className="sm:col-span-2 rounded-lg border bg-gray-50/70 p-4 space-y-3">
+          <div className="text-xs font-semibold uppercase tracking-wide text-gray-700">
+            Zero-Downtime Secret Rotation (Optional)
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor={`gateway-prev-secret-${provider}-${mode}`}
+                className="block text-xs font-medium mb-1"
+              >
+                Previous Signing Secret
+              </label>
+              <input
+                id={`gateway-prev-secret-${provider}-${mode}`}
+                type="password"
+                autoComplete="off"
+                value={current.previousWebhookSecret ?? ''}
+                onChange={(e) => updateField('previousWebhookSecret', e.target.value)}
+                placeholder="whsec_previous_..."
+                className="w-full rounded-lg border bg-white px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor={`gateway-prev-expires-${provider}-${mode}`}
+                className="block text-xs font-medium mb-1"
+              >
+                Previous Secret Expires At (ISO)
+              </label>
+              <input
+                id={`gateway-prev-expires-${provider}-${mode}`}
+                type="text"
+                value={current.previousSecretExpiresAt ?? ''}
+                onChange={(e) => updateField('previousSecretExpiresAt', e.target.value)}
+                placeholder="2026-12-22T18:00:00Z"
+                className="w-full rounded-lg border bg-white px-3 py-2 text-sm"
+              />
+            </div>
+          </div>
+        </div>
       </div>
 
       <div>
-        <label htmlFor={`gateway-webhook-url-${provider}-${mode}`} className="block text-sm font-medium mb-1">
+        <label
+          htmlFor={`gateway-webhook-url-${provider}-${mode}`}
+          className="block text-sm font-medium mb-1"
+        >
           Webhook Endpoint URL
         </label>
         <div className="flex gap-2">
@@ -489,6 +623,10 @@ export default function GatewaySettingsPanel({
             {copiedWebhook ? 'Copied!' : 'Copy'}
           </button>
         </div>
+        <p className="mt-1 text-xs text-gray-500">
+          Send signed POSTs with <code>x-webhook-signature</code>, <code>x-webhook-timestamp</code>, and{' '}
+          <code>x-webhook-event-id</code>.
+        </p>
       </div>
 
       <div className="flex items-center justify-between pt-2">
