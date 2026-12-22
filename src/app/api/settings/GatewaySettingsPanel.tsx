@@ -64,6 +64,28 @@ function isValidIsoTimestamp(value: string): boolean {
   return Number.isFinite(parsed);
 }
 
+function formatRotationWindowStatus(rawExpiry: string): {
+  label: string;
+  tone: 'muted' | 'active' | 'expired';
+} {
+  const trimmed = rawExpiry.trim();
+  if (!trimmed) {
+    return { label: 'No active window', tone: 'muted' };
+  }
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) {
+    return { label: 'Invalid ISO date', tone: 'expired' };
+  }
+  const formatted = new Date(parsedMs).toLocaleString(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+  if (parsedMs <= Date.now()) {
+    return { label: `Expired (${formatted})`, tone: 'expired' };
+  }
+  return { label: `Active until ${formatted}`, tone: 'active' };
+}
+
 function normalizeConnection(
   raw: GatewayConnectionFormState | undefined,
   provider: SettingsGatewayProvider,
@@ -161,6 +183,16 @@ export default function GatewaySettingsPanel({
     [provider]
   );
 
+  const rotationStatus = useMemo(
+    () => formatRotationWindowStatus(current.previousSecretExpiresAt ?? ''),
+    [current.previousSecretExpiresAt]
+  );
+
+  const hasRotationValues = Boolean(
+    (current.previousWebhookSecret ?? '').trim() ||
+      (current.previousSecretExpiresAt ?? '').trim()
+  );
+
   const webhookUrl = `${normalizeBaseUrl(baseUrl)}/api/webhooks/generic/${encodeURIComponent(
     tenantId
   )}`;
@@ -209,6 +241,24 @@ export default function GatewaySettingsPanel({
     });
   }
 
+  function clearRotationFields() {
+    setMessage((prev) => (prev?.type === 'err' ? null : prev));
+    dirtyKeysRef.current.add(activeKey);
+    setConnections((prev) => {
+      const base = normalizeConnection(prev[activeKey], provider, mode);
+      return {
+        ...prev,
+        [activeKey]: {
+          ...base,
+          provider,
+          mode,
+          previousWebhookSecret: '',
+          previousSecretExpiresAt: '',
+        },
+      };
+    });
+  }
+
   async function handleCopyWebhook() {
     try {
       if (!navigator.clipboard?.writeText) {
@@ -251,7 +301,7 @@ export default function GatewaySettingsPanel({
     if (!isValidIsoTimestamp(cleanPreviousSecretExpiresAt)) {
       setMessage({
         type: 'err',
-        text: 'Previous Secret Expires At must be a valid ISO timestamp (e.g. 2026-12-22T18:00:00Z).',
+        text: 'Previous Secret Expires At must be a valid ISO timestamp (e.g. YYYY-MM-DDTHH:mm:ssZ).',
       });
       return;
     }
@@ -558,9 +608,35 @@ export default function GatewaySettingsPanel({
         )}
 
         <div className="sm:col-span-2 rounded-lg border bg-gray-50/70 p-4 space-y-3">
-          <div className="text-xs font-semibold uppercase tracking-wide text-gray-700">
-            Zero-Downtime Secret Rotation (Optional)
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wide text-gray-700">
+                Zero-Downtime Secret Rotation (Optional)
+              </span>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                  rotationStatus.tone === 'active'
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : rotationStatus.tone === 'expired'
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-gray-200 text-gray-600'
+                }`}
+              >
+                {rotationStatus.label}
+              </span>
+            </div>
+
+            {hasRotationValues && (
+              <button
+                type="button"
+                onClick={clearRotationFields}
+                className="text-xs font-medium text-gray-600 underline hover:text-gray-900"
+              >
+                Clear rotation fields
+              </button>
+            )}
           </div>
+
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
               <label
@@ -592,7 +668,7 @@ export default function GatewaySettingsPanel({
                 type="text"
                 value={current.previousSecretExpiresAt ?? ''}
                 onChange={(e) => updateField('previousSecretExpiresAt', e.target.value)}
-                placeholder="2026-12-22T18:00:00Z"
+                placeholder="YYYY-MM-DDTHH:mm:ssZ"
                 className="w-full rounded-lg border bg-white px-3 py-2 text-sm"
               />
             </div>
